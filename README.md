@@ -1,5 +1,5 @@
 > **HandsFree development branch for macOS**
-> [Build and try the voice prototype](docs/handsfree-build.md) with local Phonon and Muse Glimmer 1.5 on Olares. This branch adds a separate two-button practice app. The download and installation links below are for upstream Freefall.
+> [Build and try the voice prototype](docs/handsfree-build.md) with local Phonon and Muse Glimmer 1.5 on Olares. The separate HandsFree app adds Silero voice detection, a practice window and read-only Desktop Guide for one selected app. The download and installation links below are for upstream Freefall.
 
 <h1 align="center">
   <picture>

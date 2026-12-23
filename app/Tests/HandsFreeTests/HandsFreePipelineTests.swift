@@ -37,7 +37,7 @@ private final class NoCapture: MicrophoneStreaming {
     func stop() {}
 }
 
-@Suite struct HandsFreePipelineTests {
+@Suite(.serialized) struct HandsFreePipelineTests {
     static var enabled: Bool {
         let env = ProcessInfo.processInfo.environment
         return ["FREEFALL_HANDSFREE_TEST_ROOT", "FREEFALL_HANDSFREE_TEST_WAV_DIR"]
@@ -55,7 +55,7 @@ private final class NoCapture: MicrophoneStreaming {
         let samples = converter.convert(audio)
         try #require(!samples.isEmpty)
         var chunker = PCMChunker()
-        var packets = chunker.push(samples + Array(repeating: Int16(0), count: 24_000))
+        var packets = chunker.push(samples + Array(repeating: Int16(0), count: 48_000))
         if let tail = chunker.flush() { packets.append(tail) }
         return packets
     }
@@ -63,7 +63,7 @@ private final class NoCapture: MicrophoneStreaming {
     @MainActor private func waitFor(_ condition: () -> Bool, runner: TurnRunner) async throws {
         let deadline = ContinuousClock.now + .seconds(36)
         while !condition() && ContinuousClock.now < deadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try await Task.sleep(nanoseconds: 1_000_000)
         }
         try #require(condition(), "Pipeline timed out. \(runner.message)")
     }
@@ -82,15 +82,21 @@ private final class NoCapture: MicrophoneStreaming {
             turns.append(worker)
             return worker
         }
-        let session = VoiceSession(runner: runner, mic: NoCapture())
+        let session = VoiceSession(runner: runner, mic: NoCapture(), checkout: root)
         defer { session.disarm() }
         try await session.controller.checkHealth()
-        for data in green { session.controller.push(data) }
+        func feed(_ packets: [Data]) async throws {
+            for data in packets {
+                session.controller.push(data)
+                try await waitFor({ !session.controller.isClassifying }, runner: runner)
+            }
+        }
+        try await feed(green)
         try await waitFor({ !turns.isEmpty }, runner: runner)
         try #require(turns.count == 1 && turns[0].target == .green)
         // Start the correction while the first worker is allowed to be in flight.
         // If green already completed, its marker must disappear on speech onset.
-        for data in blue { session.controller.push(data) }
+        try await feed(blue)
         try #require(runner.marker == nil)
         var subsequent: [Target] = []
         let observer = runner.$marker.compactMap { $0?.color }.sink { subsequent.append($0) }
@@ -102,5 +108,46 @@ private final class NoCapture: MicrophoneStreaming {
         #expect(turns[1].target == .blue && !turns[1].cancelled)
         #expect(runner.marker?.matches(.blue, swapped: runner.swapped) == true, "\(runner.message)")
         #expect(subsequent == [.blue])
+    }
+
+    /// The actual Guide path from synthesized speech to the private worker and
+    /// ClientSession renderer. A generated two-button image stands in for the
+    /// selected window. Never read a real screen or request TCC permissions.
+    @MainActor @Test(.enabled(if: HandsFreePipelineTests.enabled))
+    func sileroToPhononToDesktopGuide() async throws {
+        let env = ProcessInfo.processInfo.environment
+        let root = URL(fileURLWithPath: try #require(env["FREEFALL_HANDSFREE_TEST_ROOT"]), isDirectory: true)
+        let wav = URL(fileURLWithPath: try #require(env["FREEFALL_HANDSFREE_TEST_WAV_DIR"]), isDirectory: true)
+        let surface = GuideTestSurface()
+        var last: GuideReply?
+        var prior = false
+        var requests = 0
+        let guide = DesktopGuide(capture: surface.source(), showsOverlay: false) { request in
+            requests += 1
+            prior = request.previous != nil
+            let result = await GuideWorker(root: root).run(request)
+            if !Task.isCancelled { last = result }
+            return result
+        }
+        let runner = TurnRunner()
+        let session = VoiceSession(runner: runner, mic: NoCapture(), checkout: root, guide: guide)
+        session.desktop = true
+        defer { session.disarm() }
+        try await session.controller.checkHealth()
+        guide.begin(surface.target)
+        try #require(guide.checkFocus())
+        for (index, filename) in ["green.wav", "blue.wav"].enumerated() {
+            for data in try packets(wav.appendingPathComponent(filename)) {
+                session.controller.push(data)
+                try await waitFor({ !session.controller.isClassifying }, runner: runner)
+            }
+            try await waitFor({ requests > index }, runner: runner)
+        }
+        try await waitFor({ !guide.busy }, runner: runner)
+        try #require(requests == 2 && prior && surface.captures == 2)
+        let result = try #require(last)
+        try #require(result.error == nil, "Guide failed with \(result.error ?? "unknown")")
+        #expect((90...410).contains(result.x ?? -1) && (210...390).contains(result.y ?? -1))
+        #expect(guide.status.contains("pointing"))
     }
 }

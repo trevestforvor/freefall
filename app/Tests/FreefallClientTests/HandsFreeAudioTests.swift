@@ -9,6 +9,25 @@ private func frame(_ value: Int16, count: Int = 1) -> Data {
 private let utterance = frame(3_000, count: 8) + frame(0, count: 40)
 
 @Suite struct HandsFreeAudioTests {
+    @Test func sileroWindowsUseTwoDecisionsToStartAndKeep500msBeforeSpeech() {
+        var detector = UtteranceDetector(windowMs: 32)
+        let silence = Data(repeating: 0, count: SileroWorker.frameBytes)
+        let speech = Data(repeating: 1, count: SileroWorker.frameBytes)
+        for _ in 0..<20 { #expect(detector.accept(silence, voiced: false) == nil) }
+        #expect(detector.accept(speech, voiced: true) == nil)
+        #expect(detector.accept(speech, voiced: true) == .began)
+        for _ in 0..<24 { #expect(detector.accept(silence, voiced: false) == nil) }
+        let expected = Data(repeating: 0, count: 24_000) + speech + speech + Data(repeating: 0, count: 38_400)
+        #expect(detector.accept(silence, voiced: false) == .finished(expected))
+    }
+
+    @MainActor @Test func missingRuntimeNeverPassesSileroHealth() async {
+        let missing = URL(fileURLWithPath: "/nonexistent/\(UUID().uuidString)", isDirectory: true)
+        await #expect(throws: SileroFailure.self) {
+            try await HandsFreeController.checkSilero(checkout: missing)
+        }
+    }
+
     @Test func acceptsOnlyAddressedCommandsCorrectionsAndStop() {
         #expect(SpokenIntent("Freefall, find “My Folder”.") == .command("find “My Folder”."))
         #expect(SpokenIntent("Free fall open Notes") == .command("open Notes"))

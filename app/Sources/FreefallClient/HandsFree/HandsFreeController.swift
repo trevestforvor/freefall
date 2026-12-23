@@ -43,14 +43,46 @@ public final class HandsFreeController {
     public var onError: ((String) -> Void)?
 
     private let recognizer: any HandsFreeTranscribing
-    private var detector = UtteranceDetector()
+    private let checkout: URL?
+    private let simulated: Bool
+    private var detector: UtteranceDetector
+    private var worker: SileroWorker?
+    private var queuedPCM = Data()
+    private var classification: Task<Void, Never>?
+    public var isClassifying: Bool { classification != nil }
     private var armed = false
     private var generation: UInt64 = 0
     private var pending: Task<Void, Never>?
 
-    public convenience init() { self.init(recognizer: PhononTranscriber()) }
+    /// The app always requires the pinned Silero worker. A missing checkout
+    /// is a startup error, never a reason to substitute an energy gate.
+    public init(checkout: URL? = nil) {
+        self.checkout = checkout ?? (Bundle.main.object(forInfoDictionaryKey: "HandsFreeCheckout") as? String)
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        recognizer = PhononTranscriber()
+        simulated = false
+        detector = UtteranceDetector(windowMs: 32)
+    }
 
-    init(recognizer: any HandsFreeTranscribing) { self.recognizer = recognizer }
+    /// Isolated test harness with injected recognition and synchronous frames.
+    init(recognizer: any HandsFreeTranscribing) {
+        self.recognizer = recognizer
+        simulated = true
+        detector = UtteranceDetector()
+        checkout = nil
+    }
+
+    deinit {
+        pending?.cancel()
+        classification?.cancel()
+        worker?.stop()
+    }
+
+    public static func checkSilero(checkout: URL) async throws {
+        let probe = SileroWorker()
+        defer { probe.stop() }
+        try await probe.start(checkout: checkout, onExit: {})
+    }
 
     /// Arm only if the intended local service responds. Reset during the
     /// asynchronous check prevents an older check from rearming a stopped mic.
@@ -60,28 +92,81 @@ public final class HandsFreeController {
         try await recognizer.checkHealth()
         try Task.checkCancellation()
         guard generation == id else { throw CancellationError() }
+        if !simulated {
+            guard let checkout else { throw SileroFailure.unavailable }
+            let helper = SileroWorker()
+            worker = helper
+            do {
+                try await helper.start(checkout: checkout) { [weak self, weak helper] in
+                    guard let self, let helper, self.worker === helper, self.armed else { return }
+                    self.fail(.unavailable)
+                }
+                try Task.checkCancellation()
+                guard generation == id && worker === helper else { throw CancellationError() }
+            } catch {
+                if worker === helper { reset() }
+                throw error
+            }
+        }
         armed = true
     }
 
     public func push(_ pcm: Data) {
         guard armed else { return }
-        for event in detector.push(pcm) {
-            guard armed else { return }
-            switch event {
-            case .began:
-                invalidatePending()
-                if armed { onSpeechStart?() }
-            case .finished(let recording):
-                transcribe(recording)
-            case .overflow:
-                onError?("That recording was too long. Please repeat a shorter instruction.")
+        if simulated {
+            for event in detector.push(pcm) where armed { handle(event) }
+            return
+        }
+        // Keep at most one second waiting behind the single in-flight frame.
+        // Dropping even one packet could turn a partial request into a command.
+        guard pcm.count <= 48_000 - queuedPCM.count else { fail(.overflow); return }
+        queuedPCM.append(pcm)
+        classifyNext()
+    }
+
+    private func classifyNext() {
+        guard classification == nil, queuedPCM.count >= SileroWorker.frameBytes, let worker else { return }
+        let frame = Data(queuedPCM.prefix(SileroWorker.frameBytes))
+        queuedPCM.removeFirst(SileroWorker.frameBytes)
+        classification = Task { [weak self] in
+            do {
+                let voiced = try await worker.classify(frame)
+                guard let self, self.worker === worker, self.armed else { return }
+                self.classification = nil
+                if let event = self.detector.accept(frame, voiced: voiced) { self.handle(event) }
+                self.classifyNext()
+            } catch {
+                guard let self, self.worker === worker else { return }
+                self.fail(.stalled)
             }
+        }
+    }
+
+    private func fail(_ failure: SileroFailure) {
+        reset()
+        onError?(failure.localizedDescription)
+    }
+
+    private func handle(_ event: UtteranceDetector.Event) {
+        switch event {
+        case .began:
+            invalidatePending()
+            if armed { onSpeechStart?() }
+        case .finished(let recording):
+            transcribe(recording)
+        case .overflow:
+            onError?("That recording was too long. Please repeat a shorter instruction.")
         }
     }
 
     public func reset() {
         armed = false
-        detector = UtteranceDetector()
+        classification?.cancel()
+        classification = nil
+        queuedPCM = Data()
+        worker?.stop()
+        worker = nil
+        detector = UtteranceDetector(windowMs: simulated ? 20 : 32)
         invalidatePending()
     }
 

@@ -5,7 +5,8 @@ protocol SpeechClassifier {
     mutating func isSpeech(_ frame: [Int16]) -> Bool
 }
 
-/// A local energy gate. It can detect a sustained rise in volume, not who spoke.
+/// Deterministic classifier used only by isolated tests. Production receives
+/// explicit Silero decisions and must never substitute an energy threshold.
 struct EnergyGate: SpeechClassifier {
     private var floor = 0.002
     private var voiced = false
@@ -32,10 +33,10 @@ struct UtteranceDetector {
     }
 
     private static let frameBytes = 480 * 2
-    private static let preRoll = 25          // 500 ms before the first voiced frame
-    private static let attack = 3            // 60 ms rejects single spikes
-    private static let release = 40          // 800 ms without a partial recognizer
-    private static let maximum = 1_500       // 30 s from first speech
+    private let preRoll: Int
+    private let attack: Int
+    private let release: Int
+    private let maximum: Int
     private var classifier: any SpeechClassifier
     private var partial = Data()
     private var history: [Data] = []
@@ -45,8 +46,12 @@ struct UtteranceDetector {
     private var quietFrames = 0
     private var draining = false
 
-    init(classifier: any SpeechClassifier = EnergyGate()) {
+    init(classifier: any SpeechClassifier = EnergyGate(), windowMs: Int = 20) {
         self.classifier = classifier
+        preRoll = (500 + windowMs - 1) / windowMs
+        attack = (60 + windowMs - 1) / windowMs
+        release = 800 / windowMs
+        maximum = 30_000 / windowMs
     }
 
     mutating func push(_ packet: Data) -> [Event] {
@@ -59,22 +64,26 @@ struct UtteranceDetector {
             guard partial.count == Self.frameBytes else { break }
             let frame = partial
             partial = Data()
-            if let event = accept(frame) { events.append(event) }
+            let voiced = classify(frame)
+            if let event = accept(frame, voiced: voiced) { events.append(event) }
         }
         return events
     }
 
-    private mutating func accept(_ frame: Data) -> Event? {
+    private mutating func classify(_ frame: Data) -> Bool {
         let samples = frame.withUnsafeBytes { raw in
             stride(from: 0, to: raw.count, by: 2).map {
                 Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0, as: Int16.self))
             }
         }
-        let voiced = classifier.isSpeech(samples)
+        return classifier.isSpeech(samples)
+    }
+
+    mutating func accept(_ frame: Data, voiced: Bool) -> Event? {
         if draining {
             // A tail of an overlong instruction cannot become a new instruction.
             quietFrames = voiced ? 0 : quietFrames + 1
-            if quietFrames >= Self.release {
+            if quietFrames >= release {
                 draining = false
                 quietFrames = 0
             }
@@ -82,17 +91,20 @@ struct UtteranceDetector {
         }
         if activeFrames == 0 {
             history.append(frame)
-            if history.count > Self.preRoll + Self.attack { history.removeFirst() }
+            if history.count > preRoll + attack { history.removeFirst() }
             streak = voiced ? streak + 1 : 0
-            guard streak == Self.attack else { return nil }
+            guard streak == attack else { return nil }
             for buffered in history { recording.append(buffered) }
+            // Silero's 32 ms frame does not divide 500 ms evenly.
+            let surplus = recording.count - (24_000 + attack * frame.count)
+            if surplus > 0 { recording.removeFirst(surplus) }
             history.removeAll(keepingCapacity: true)
             activeFrames = streak
             streak = 0
             return .began
         }
         activeFrames += 1
-        if activeFrames > Self.maximum {
+        if activeFrames > maximum {
             recording = Data()
             activeFrames = 0
             quietFrames = 0
@@ -101,7 +113,7 @@ struct UtteranceDetector {
         }
         recording.append(frame)
         quietFrames = voiced ? 0 : quietFrames + 1
-        guard quietFrames >= Self.release else { return nil }
+        guard quietFrames >= release else { return nil }
         let utterance = recording
         recording = Data()
         quietFrames = 0
