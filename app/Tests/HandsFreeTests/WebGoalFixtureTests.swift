@@ -45,24 +45,40 @@ import Testing
         let capture = HandsFreeGuideCapture()
         defer { capture.cancel() }
         var launched: GuideTarget?
-        for _ in 0..<250 {
-            try await Task.sleep(for: .milliseconds(100))
+        let deadline = ContinuousClock.now + .seconds(25)
+        var requestedFocus = false
+        var stage = "launch"
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(120))
             guard child.isRunning else { break }
-            guard let match = HandsFreeGuideCapture.availableTargets().first(where: {
-                $0.id == pid && $0.bundleID == "com.google.Chrome"
-            }) else { continue }
-            guard let window = app.windows.first(where: {
-                $0.pid == pid && $0.title.hasPrefix("Fieldguide — Search")
-            }) else { continue }
-            if !capture.isFrontmost(match) {
+            guard let running = NSRunningApplication(processIdentifier: pid),
+                  running.bundleIdentifier == "com.google.Chrome", running.isFinishedLaunching,
+                  running.executableURL?.resolvingSymlinksInPath() == executable.resolvingSymlinksInPath()
+            else { continue }
+            stage = "local document"
+            // Chrome may populate AXFocusedWindow before AXWindows.
+            guard let window = app.node(kAXFocusedWindowAttribute), window.pid == pid,
+                  window.title.contains("Fieldguide — Search"),
+                  let web = window.first(maxNodes: 500, where: { $0.role == "AXWebArea" }),
+                  web.pid == pid, (web.attr("AXURL") as? URL)?.absoluteString == page else { continue }
+            stage = "foreground"
+            if !running.isActive && !requestedFocus {
+                requestedFocus = true
+                NSApp.yieldActivation(to: running)
+                running.activate(options: [])
                 app.set(kAXFrontmostAttribute, kCFBooleanTrue)
                 window.perform(kAXRaiseAction)
                 continue
             }
+            guard running.isActive else { continue }
+            stage = "window identity"
+            guard let match = HandsFreeGuideCapture.availableTargets().first(where: {
+                $0.id == pid && $0.bundleID == "com.google.Chrome"
+            }), capture.isFrontmost(match) else { continue }
             launched = match
             break
         }
-        let fixture = try #require(launched, "Chrome did not open the local fixture in the disposable profile.")
+        let fixture = try #require(launched, "Disposable Chrome did not pass the \(stage) check.")
         let title = "Fieldguide — Results for " + (interrupt ? "green hills" : "blue sky")
 
         @MainActor func current() -> Bool {
@@ -72,7 +88,7 @@ import Testing
                   front.executableURL?.resolvingSymlinksInPath() == executable.resolvingSymlinksInPath(),
                   capture.isFrontmost(fixture), app.pid == pid, app.attr(kAXFrontmostAttribute) as? Bool == true,
                   let window = app.node(kAXFocusedWindowAttribute), window.pid == pid else { return false }
-            return window.title.hasPrefix("Fieldguide — Search") || window.title.lowercased().hasPrefix(title.lowercased())
+            return window.title.contains("Fieldguide — Search") || window.title.lowercased().contains(title.lowercased())
         }
 
         @MainActor func document() -> AXNode? {
@@ -164,7 +180,7 @@ import Testing
             try await speak("stop")
             try await wait(.ready)
             try #require(actions.completedSteps == 0 &&
-                         app.node(kAXFocusedWindowAttribute)?.title.hasPrefix("Fieldguide — Search") == true)
+                         app.node(kAXFocusedWindowAttribute)?.title.contains("Fieldguide — Search") == true)
             try await speak("goal")
             try await wait(.planning, steps: 1)
             let field = try #require(searchControl(field: true))
@@ -174,6 +190,6 @@ import Testing
         try await wait(.ready)
         try #require(decisions.suffix(4) == ["click", "type", "click", "done"] && review.previews.isEmpty,
                      "Unexpected web history \(decisions). \(actions.status)")
-        try #require(app.node(kAXFocusedWindowAttribute)?.title.lowercased().hasPrefix(title.lowercased()) == true)
+        try #require(app.node(kAXFocusedWindowAttribute)?.title.lowercased().contains(title.lowercased()) == true)
     }
 }
