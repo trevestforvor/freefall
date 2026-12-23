@@ -155,6 +155,11 @@ public final class MicStreamer: MicrophoneStreaming {
     public private(set) var running = false
     /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
+    /// HandsFree pins its selection. Keep the stock client's device fallback.
+    public var requireSelectedDevice = false
+    private struct InputUnavailable: LocalizedError {
+        var errorDescription: String? { "Couldn’t open that microphone. Refresh the input list and choose another." }
+    }
 
     public init() {}
 
@@ -168,8 +173,17 @@ public final class MicStreamer: MicrophoneStreaming {
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
+        if requireSelectedDevice {
+            var actual: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard let deviceID, let unit = input.audioUnit,
+                  AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                       &actual, &size) == noErr, actual == deviceID else { throw InputUnavailable() }
+        }
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
-        converter = PCMConverter(from: fmt)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0, let streamConverter = PCMConverter(from: fmt)
+        else { throw InputUnavailable() }
+        converter = streamConverter
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
         do {
             try engine.start()

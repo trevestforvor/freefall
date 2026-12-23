@@ -42,6 +42,9 @@ enum SpokenIntent: Equatable {
 public final class HandsFreeController {
     public var onSpeechStart: (() -> Void)?
     public var onUnaddressed: (() -> Void)?
+    /// A Practice-only shortcut. Never give an unaddressed transcript to a
+    /// command handler. Only the canonical color can leave the recognizer.
+    public var onPracticeColor: ((String) -> Bool)?
     public var onBusy: ((Bool) -> Void)?
     public var onCommand: ((String) -> Void)?
     public var onCorrection: ((String) -> Void)?
@@ -184,6 +187,14 @@ public final class HandsFreeController {
         onBusy?(false)
     }
 
+    static func practiceColor(_ text: String) -> String? {
+        guard text.utf8.count <= 80 else { return nil }
+        let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard words.range(of: #"^(please )?(click( on)?|point to|find) (the )?(blue|green)( (button|one))?[.!?]?$"#,
+                          options: .regularExpression) != nil else { return nil }
+        return words.contains("blue") ? "blue" : "green"
+    }
+
     private func transcribe(_ audio: Data) {
         let id = generation
         pending = Task { [weak self, recognizer] in
@@ -205,7 +216,9 @@ public final class HandsFreeController {
                 case .stop: self.onStop?()
                 case .command(let command): self.onCommand?(command)
                 case .correction(let correction): self.onCorrection?(correction)
-                case nil: self.onUnaddressed?()
+                case nil:
+                    if let color = Self.practiceColor(text), self.onPracticeColor?(color) == true { return }
+                    self.onUnaddressed?()
                 }
             case .failure(let error):
                 self.onError?((error as? PhononError)?.errorDescription

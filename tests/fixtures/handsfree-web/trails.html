@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Fieldguide — @TITLE@</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; font: 17px/1.5 system-ui, sans-serif; color: #163a30; background: #f9f6eb }
+    header, main { margin: auto; width: min(86%, 960px) }
+    header, .route { display: flex; align-items: center; justify-content: space-between; gap: 1rem }
+    header { min-height: 11vh; border-bottom: 1px solid #9baa9c }
+    strong { font: bold 25px Georgia, serif; letter-spacing: -1px }
+    small, .section { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.8px }
+    .section { margin: 5vh 0 1vh; color: #7c4829 }
+    h1 { margin: 0; font: normal clamp(38px, 6vw, 70px)/1.05 Georgia, serif; letter-spacing: -2px }
+    p { margin: 2vh 0 4vh; max-width: 70ch }
+    svg { display: block; width: 100%; height: 32vh; border-radius: 14px }
+    .explore svg { height: 55vh }
+    .route { margin-top: 4vh; padding-top: 3vh; border-top: 1px solid #9baa9c }
+    .explore .route { margin-top: 22vh; padding-top: 6vh; padding-bottom: 30vh }
+    a { display: inline-flex; align-items: center; justify-content: space-between; gap: 40px; padding: 15px 22px;
+        font-weight: 600; font-size: 20px; color: #fff; background: #185642; border-radius: 11px; text-decoration: none }
+    a span { font-weight: 400; font-size: 24px; line-height: 1 }
+    a:hover, a:focus-visible { background: #943d19 }
+    @media (max-width: 600px) { .route { flex-wrap: wrap } a { width: 100% } }
+  </style>
+</head>
+<body class="@ROUTE@">
+  <header><strong>Fieldguide</strong><small>North Cascades</small></header>
+  <main>
+    <div class="section">Trail notes &nbsp; / &nbsp; @NUMBER@</div>
+    <h1>@TITLE@</h1>
+    <p>@INTRO@</p>
+    <svg viewBox="0 0 960 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <rect width="960" height="380" fill="#eeddb9"/>
+      <circle cx="645" cy="114" r="67" fill="#e77448"/>
+      <path d="M0 148L154 57L344 188L460 111L633 202L784 126L960 162V380H0Z" fill="#b6bfa3"/>
+      <path d="M0 190L169 124L260 172L390 38L537 165L600 146L772 250L960 146V380H0Z" fill="#638d81"/>
+      <path d="M390 38L316 114L374 87L394 112L407 81L479 115Z" fill="#fcf2d7"/>
+      <path d="M390 38L394 112L407 81L479 115L537 165L433 210Z" fill="#3a746c"/>
+      <path d="M0 165Q205 225 330 268T711 248L960 190V380H0Z" fill="#236055"/>
+      <path d="M308 380Q525 346 485 309T620 260Q482 281 510 303T455 380Z" fill="#f3c977"/>
+      <path d="M0 246L95 275L112 246L105 246L126 205L144 246L137 246L158 290L209 308L246 243L233 243L265 183L295 243L283 243L317 324L476 380H0ZM960 226L830 268L795 193L805 193L782 149L760 193L772 193L730 294L537 380H960Z" fill="#133e35"/>
+    </svg>
+    @NEXT@
+  </main>
+</body>
+</html>

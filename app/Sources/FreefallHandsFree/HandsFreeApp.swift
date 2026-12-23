@@ -1,6 +1,8 @@
 import AppKit
 import AVFoundation
+import CoreAudio
 import FreefallClient
+import FreefallCore
 import SwiftUI
 
 enum HandsFreeMode: Hashable {
@@ -13,6 +15,64 @@ enum HandsFreeMode: Hashable {
         case .actions: return "Start Actions"
         case .goals: return "Start Goals"
         }
+    }
+}
+
+/// Resolve the device again at Start. Core Audio can assign a new numeric
+/// ID after reconnection. Never silently substitute an unplugged selection.
+struct MicrophoneInputs {
+    var devices: [AudioInputDevice] = []
+    var systemID: AudioDeviceID?
+
+    static func current() -> Self {
+        let devices = CoreAudioInputs().inputDevices()
+        var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let result = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property, 0, nil, &size, &id)
+        return Self(devices: devices, systemID: result == noErr && id != 0 ? id : nil)
+    }
+
+    var systemLabel: String {
+        guard let device = devices.first(where: { $0.id == systemID }) else { return "System default" }
+        return "Default · \(device.name)"
+    }
+
+    func id(for uid: String?) -> AudioDeviceID? {
+        guard let uid else { return systemID }
+        return MicrophoneChoice.resolve(uid: uid, in: devices)?.id
+    }
+}
+
+/// Keep meter refreshes separate from the settings window and voice pipeline.
+/// A slow UI can lose level samples, never audio packets.
+@MainActor final class InputMeter: ObservableObject {
+    static let count = 12
+    @Published private(set) var bars = 0
+    private(set) var hasSignal = false
+    private var task: Task<Void, Never>?
+
+    func start(_ mic: any MicrophoneStreaming) {
+        stop()
+        let (levels, output) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        mic.onLevel = { @Sendable level in output.yield(level) }
+        task = Task { [weak self] in
+            for await level in levels {
+                guard !Task.isCancelled, let self else { return }
+                let value = level.isFinite ? min(1, max(0, level)) : 0
+                let bars = Int(ceil(value * Double(Self.count)))
+                if bars > 0 { self.hasSignal = true }
+                if self.bars != bars { self.bars = bars }
+            }
+        }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        bars = 0
+        hasSignal = false
     }
 }
 
@@ -42,6 +102,38 @@ enum HandsFreeMode: Hashable {
         return mode == .goals || automaticSteps ? canAutomate : true
     }
 
+    let meter = InputMeter()
+    @Published private(set) var inputs = MicrophoneInputs()
+    @Published var microphoneUID: String?
+    @Published private(set) var speechDetected = false
+    @Published private var missedQuestion = false
+    @Published private var quietInput = false
+
+    var microphoneStatus: String {
+        if preparing { return "Starting…" }
+        if !armed { return "Mic off" }
+        if desktop && !entered { return "Waiting for app" }
+        if transcribing { return "Transcribing" }
+        return speechDetected ? "Speech detected" : "Listening"
+    }
+
+    var statusText: String {
+        guard armed else { return runner.message }
+        if transcribing { return "Transcribing on this Mac…" }
+        if quietInput && !speechDetected && !runner.busy && !desktop {
+            return "No input level yet. Check mute and input gain, or stop and choose a different microphone."
+        }
+        if isActing { return actions.status }
+        if mode == .guide {
+            return missedQuestion ? "I heard speech. Start a question with “Freefall”." : guide.status
+        }
+        return runner.message
+    }
+
+    func refreshInputs() {
+        if !armed && !preparing { inputs = .current() }
+    }
+
     private let mic: any MicrophoneStreaming
     private var watch = MicrophoneAudioWatch()
     private var audioStream: AsyncStream<Data>.Continuation?
@@ -63,6 +155,8 @@ enum HandsFreeMode: Hashable {
         self.guide.onStop = { [weak self] in self?.disarm() }
         controller.onSpeechStart = { [weak self] in
             guard let self else { return }
+            self.speechDetected = true
+            self.missedQuestion = false
             switch self.mode {
             case .actions, .goals: self.actions.speechBegan()
             case .guide: self.guide.speechBegan()
@@ -77,12 +171,23 @@ enum HandsFreeMode: Hashable {
             else if self.desktop { self.guide.stopQuestion() }
             else { self.runner.stop("Stopped · Microphone still on") }
         }
+        controller.onPracticeColor = { [weak self] color in
+            guard let self, self.mode == .practice, let target = Target(rawValue: color) else { return false }
+            self.lastAddressed = Date()
+            self.runner.request(target)
+            return true
+        }
         controller.onUnaddressed = { [weak self] in
-            guard let self, self.isActing else { return }
-            self.actions.unaddressed()
+            guard let self else { return }
+            switch self.mode {
+            case .practice: self.runner.unaddressed()
+            case .guide: self.missedQuestion = true
+            case .actions, .goals: self.actions.unaddressed()
+            }
         }
         controller.onBusy = { [weak self] busy in
             guard let self else { return }
+            self.speechDetected = false
             self.transcribing = busy
             if self.isActing { self.actions.transcribing(busy) }
             else if self.desktop {
@@ -148,6 +253,7 @@ enum HandsFreeMode: Hashable {
         }
         // Hold the selected scope through asynchronous permission prompts.
         let requestedMode = mode
+        let requestedMic = microphoneUID
         let requestedTarget = selected
         let requestedAutomatic = automaticSteps
         let token = UUID()
@@ -161,11 +267,20 @@ enum HandsFreeMode: Hashable {
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
                 guard token == generation else { return }
                 guard granted else { disarm("Allow microphone access for HandsFree in System Settings."); return }
-                guard mode == requestedMode, selected == requestedTarget,
+                guard mode == requestedMode, selected == requestedTarget, requestedMic == microphoneUID,
                       automaticSteps == requestedAutomatic, !desktop || canGuide else {
-                    disarm("The selected mode or app changed. Start again.")
+                    disarm("The selected mode, app or microphone changed. Start again.")
                     return
                 }
+                inputs = .current()
+                let inputID = inputs.id(for: requestedMic)
+                guard let inputID else {
+                    disarm("That microphone disconnected. Choose another input and start again.")
+                    return
+                }
+                mic.deviceID = inputID
+                (mic as? MicStreamer)?.requireSelectedDevice = true
+                meter.start(mic)
                 // Bounded stream: never build an unbounded queue on the audio thread.
                 let (stream, output) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(25))
                 audioStream = output
@@ -188,12 +303,15 @@ enum HandsFreeMode: Hashable {
                     checkTarget()
                     guard token == generation else { return }
                 } else {
-                    runner.stop("Listening · Say “Freefall, point to the blue button.”")
+                    runner.stop("Try “Click on the blue button” or “Freefall, point to green.”")
                 }
+                let started = ContinuousClock.now
                 watchdog = Task { [weak self] in
                     while !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 500_000_000)
                         guard let self, token == self.generation else { return }
+                        let quiet = !self.meter.hasSignal && ContinuousClock.now - started > .seconds(4)
+                        if quiet != self.quietInput { self.quietInput = quiet }
                         self.checkTarget()
                         guard token == self.generation else { return }
                         if self.desktop && !self.entered && Date().timeIntervalSince(self.lastAddressed) > 30 {
@@ -229,15 +347,37 @@ enum HandsFreeMode: Hashable {
         preparing = false
         armed = false
         transcribing = false
+        speechDetected = false
+        missedQuestion = false
+        meter.stop()
+        quietInput = false
         audioStream?.finish()
         audioStream = nil
         mic.stop()
+        mic.onLevel = nil
         mic.onChunk = nil
         automaticSteps = false
         actions.end()
         guide.end()
         controller.reset()
         runner.stop(reason)
+    }
+}
+
+private struct InputLevelView: View {
+    @ObservedObject var meter: InputMeter
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<InputMeter.count, id: \.self) { index in
+                Capsule()
+                    .fill(index < meter.bars ? Color.green : Color.secondary.opacity(0.23))
+                    .frame(width: 5, height: 13)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Microphone level")
+        .accessibilityValue("\(meter.bars) of \(InputMeter.count)")
     }
 }
 
@@ -250,7 +390,7 @@ struct LabWindow: View {
     private var micActive: Bool { session.armed || session.preparing }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Hands-free").font(.system(size: 26, weight: .semibold))
@@ -273,6 +413,7 @@ struct LabWindow: View {
                 Text("Glimmer Goals").tag(HandsFreeMode.goals)
             }.labelsHidden().pickerStyle(.segmented).disabled(micActive)
                 .onChange(of: session.mode) { _, _ in session.modeChanged() }
+            microphone
             if session.desktop {
                 GuideSettings(session: session, guide: guide)
             } else {
@@ -285,15 +426,15 @@ struct LabWindow: View {
                     Image(systemName: session.armed ? "waveform" : "mic.slash")
                         .foregroundStyle(session.armed ? Color.red : Color.secondary)
                 }
-                Text(session.transcribing ? "Transcribing on this Mac…" :
-                     (session.desktop && session.armed ? (session.isActing ? actions.status : guide.status) : runner.message))
+                Text(session.statusText)
                     .font(.body.weight(.medium)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                if session.armed { Text("MIC ON").font(.caption.bold()).foregroundStyle(.red) }
             }.frame(minHeight: 32)
             Divider()
             if session.mode == .goals {
-                Text("Try “Freefall, show me results for blue sky.” Before typing starts, say “Actually, find green hills.”")
+                Text(session.selected?.usesWebGoals == true ?
+                     "Try “Freefall, scroll down and open Mountain Trails.” Say “Actually, open Summit Guide” to change course." :
+                     "Try “Freefall, show me results for blue sky.” Before typing starts, say “Actually, find green hills.”")
                     .fixedSize(horizontal: false, vertical: true)
                 Text("Say “Stop” to cancel the remaining steps. The mic stays on. Press Esc to mute. Completed clicks and inserted text stay in place.")
                     .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -311,17 +452,18 @@ struct LabWindow: View {
                 Text("Say “Stop” to clear a question. Click the stop button beside the pointer or return here to turn off the mic.")
                     .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Say “Freefall, point to green.” Then interrupt with “Actually, blue.”")
+                Text("In Practice, say “Click on blue.” Change your mind with “Actually, green.”")
                 Text("Only the practice image and a color request go to Olares. No desktop capture or clicks. Escape turns off the microphone.")
                     .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(26).frame(width: 652)
+        .onAppear { session.refreshInputs() }
         .onDisappear { session.disarm() }
         .onChange(of: phase) { _, value in
             // The chosen window can completely cover the settings window.
             if value == .background && !session.desktop { session.disarm() }
-            if value == .active { session.refreshTargets() }
+            if value == .active { session.refreshInputs(); session.refreshTargets() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { event in
             let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -333,6 +475,32 @@ struct LabWindow: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in session.disarm() }
         .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in session.disarm() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.disarm() }
+    }
+
+    private var microphone: some View {
+        HStack(spacing: 10) {
+            Label(session.microphoneStatus, systemImage: session.armed ? "mic.fill" : "mic.slash")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(session.armed ? Color.primary : Color.secondary)
+                .frame(width: 132, alignment: .leading)
+            InputLevelView(meter: session.meter)
+                .help("Speak while listening. If the bars stay empty, mute and choose a different microphone.")
+            Spacer()
+            Picker("Microphone", selection: $session.microphoneUID) {
+                Text(session.inputs.systemLabel).tag(String?.none)
+                ForEach(session.inputs.devices, id: \.uid) { device in
+                    Text(device.name).tag(Optional(device.uid))
+                }
+                if let uid = session.microphoneUID, session.inputs.id(for: uid) == nil {
+                    Text("Disconnected input").tag(Optional(uid))
+                }
+            }
+            .labelsHidden().lineLimit(1).frame(width: 295).disabled(micActive)
+            Button { session.refreshInputs() } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .help("Refresh microphone list").accessibilityLabel("Refresh microphone list").disabled(micActive)
+        }
     }
 
     @ViewBuilder private var practice: some View {

@@ -31,6 +31,7 @@ enum ActionVoice {
             switch previous {
             case .click: verb = .click
             case .type: verb = .type
+            case .scroll: return nil
             }
             implicit = true
         }

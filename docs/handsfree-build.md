@@ -8,6 +8,23 @@ steps for one session. In **Glimmer Goals**, describe what you want and
 let Glimmer on Olares choose the next step as the window changes. All
 modes start with the microphone off.
 
+## Check microphone input first
+
+In **Practice**, select a microphone, choose **Start listening** and wait for
+**Listening**. Say **“Click on the blue.”** The bars show input level.
+**Speech detected** means Silero heard speech. **Transcribing** means
+Phonon is working locally. A successful Glimmer response outlines the
+color without sending a desktop click. Try **“Actually, green.”** A direct
+color request works without a wake word only in Practice. Other modes
+require **“Freefall”** for new requests.
+
+If the bars stay flat, check the microphone’s mute button and input level
+in **System Settings → Sound → Input**. Stop, refresh the input list and
+choose the correct device. If the bars move but speech never finishes,
+pause for a second in a quiet room. If you can click a color manually and
+get an outline, the separate Olares inference path is working. Practice
+mutes when the app goes into the background.
+
 ## Try Glimmer Goals
 
 1. Start with a disposable app window containing an empty Search field and
@@ -61,15 +78,42 @@ exposes named controls through macOS Accessibility.
 4. Press **Esc** to mute. To close the practice browser, press **Control-C**
    in its Terminal window. Your existing Chrome profile is separate.
 
-The first goal binds the session to the active document, address and
-viewport. In Chromium browsers Freefall may temporarily request full
-Accessibility controls for the selected browser process, including its
-other tabs. It releases the request when Goals ends. The first goal can
-take a few seconds longer while the page becomes accessible. Only the
-selected page is eligible for input or image sharing. A change detected during a goal stops the work. A search that
-loads a new URL may have succeeded already. Check the results and start
-Goals again before acting on the new page. The browser path is specific to
-Glimmer Goals. Guide and the two Actions modes keep their existing behavior.
+### Navigate across pages
+
+For a local three-page trial, use the following command in place of the
+search demo. Select the Chrome process printed by the server, start Goals,
+bring the demo forward and click the page background.
+
+```sh
+.venv/bin/python -I tests/fixtures/handsfree-web/serve.py --explore
+```
+
+Say **“Freefall, scroll down and open Mountain Trails, then open the Summit
+Guide.”** Glimmer sees another observation after each action. It can scroll to
+nearby accessible content, choose the visible Mountain Trails link, then
+choose Summit Guide on the second page. All three pages use the same tab.
+Say **“Stop”** to cancel pending steps or **“Actually, open Mountain Trails”**
+to replace a pending request. A completed scroll or click stays in place.
+Corrections after typing require a confirmed transition away from the
+edited document. Check any text that was already entered.
+
+The first goal binds the session to the foreground browser window, active
+document and viewport. Chromium may need a few seconds to enable full
+Accessibility for that browser process, including its other tabs. The
+request ends with the session. Freefall only shares the selected page.
+Link navigation requires a verifiable selected tab and the exact checked
+destination on the same origin (scheme, host and port). A search can also
+load a recognized results URL containing the submitted query. Freefall
+waits for a stable document before sharing the next image. Switching
+tabs, an unexpected destination, or an unconfirmed transition stops
+further steps. Check the browser before starting a fresh session. A site
+can still redirect or open a tab in response to a press.
+
+Scroll uses the browser’s Accessibility action to reveal a nearby element.
+The distance varies with page layout. A page may have no suitable anchor.
+Within a goal, Glimmer can scroll at most three consecutive times in one
+direction. A link transition allows a new direction. The five-action
+budget includes scrolls. Navigation is exclusive to Glimmer Goals.
 
 **What works.** The page must expose uniquely named, visible, enabled controls
 through macOS Accessibility. Examples include Search, Find and Filter fields,
@@ -85,7 +129,7 @@ write stops the goal. Freefall never retries it.
 **Limits.** The browser must expose its active document and controls to
 Accessibility. Support varies across Chromium browsers and Safari. If the
 page cannot be read, focus the document or try the accessible Chrome demo.
-Browser toolbars, links, embedded frames, login and payment pages, protected
+Browser toolbars, cross-origin links, embedded frames, login and payment pages, protected
 fields, arbitrary editors and generic form submissions are outside this mode.
 Only HTTPS and local loopback HTTP are eligible. Site scripts can react to
 focus, typing or a click, and a page can mislabel its controls. Only use
@@ -220,7 +264,8 @@ still react to typing or a button press, so avoid sensitive workflows.
   focus or empty-field status, and the steps completed for this goal to
   the configured Olares endpoint. Images can include newly entered text
   and results. For browsers, the Mac masks pixels outside the verified page
-  viewport before sending each image. The document URL, browser identifiers
+  viewport before sending each image. Visible eligible link titles are sent as
+  control labels. Link destinations, the document URL, browser identifiers
   and Accessibility handles stay out of the request. A URL or personal data
   printed inside the page can still be visible. Audio stays on the Mac. To give the steps yourself and keep
   planning on this Mac, choose **Actions** and enable **Hands-free steps**.
@@ -324,7 +369,7 @@ Run the offline suites after installing the development dependencies.
 
 ```sh
 uv pip install --python .venv/bin/python -e '.[dev]'
-sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide|GlimmerGoal|WebGoal'
+sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide|GlimmerGoal|WebGoal|WebNavigation|WebScroll'
 .venv/bin/python -m pytest tests/test_handsfree*.py
 ```
 
@@ -355,6 +400,9 @@ test with `sh scripts/test_handsfree_web.sh`. It creates disposable Chrome
 profiles, uses generated speech and checks the local page title after a
 search, a stop and a replacement goal. It sends only the local fixture page
 image and generated goal context to the configured Olares planner.
+Run `sh scripts/test_handsfree_web.sh navigation` for the three-page trip,
+a spoken stop and a correction. Both tests take foreground focus and use
+synthetic speech instead of opening a microphone.
 
 For a manual trial, open `app/build/HandsFreeFixture.app` after running a
 fixture command. Choose the fixture under **Shared app** and bring its

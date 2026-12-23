@@ -1,4 +1,5 @@
 import Foundation
+import FreefallCore
 import Testing
 @testable import FreefallHandsFree
 
@@ -124,6 +125,69 @@ import Testing
             #expect(runner.marker == (stop == 3 ? updated : nil))
             #expect(starts <= 2)
         }
+    }
+
+    @Test func practiceShowsWhetherSpeechWasUnderstoodAndNeverRelaysShortcutsToDesktop() {
+        let worker = ManualTurn()
+        let session = VoiceSession(runner: TurnRunner { worker }, mic: NoCapture())
+        #expect(session.microphoneStatus == "Mic off")
+        session.controller.onSpeechStart?()
+        #expect(session.speechDetected)
+        let listening = session.runner.message
+        session.controller.onBusy?(true)
+        #expect(!session.speechDetected && session.transcribing)
+        session.controller.onBusy?(false)
+        session.controller.onUnaddressed?()
+        #expect(!session.transcribing && session.runner.message != listening)
+        #expect(session.runner.message.contains("Freefall") && worker.target == nil)
+        for mode in [HandsFreeMode.actions, .guide, .goals] {
+            session.mode = mode
+            #expect(session.controller.onPracticeColor?("blue") == false)
+            #expect(worker.target == nil)
+            session.disarm("Window changed.")
+            #expect(session.statusText == "Window changed.")
+        }
+        session.mode = .practice
+        #expect(session.controller.onPracticeColor?("blue") == true)
+        #expect(worker.target == .blue)
+        session.disarm()
+        worker.reply?(blue)
+        #expect(session.runner.marker == nil && !session.speechDetected && !session.transcribing)
+    }
+
+    @Test func microphoneSelectionTracksReconnectedDevicesWithoutSilentFallback() {
+        var inputs = MicrophoneInputs(devices: [
+            AudioInputDevice(id: 4, uid: "built-in", name: "Internal microphone"),
+            AudioInputDevice(id: 7, uid: "usb", name: "USB microphone")
+        ], systemID: 4)
+        #expect(inputs.systemLabel.contains("Internal microphone"))
+        #expect(inputs.id(for: nil) == 4)
+        #expect(inputs.id(for: "usb") == 7)
+        inputs.devices[1].id = 19
+        #expect(inputs.id(for: "usb") == 19)
+        inputs.devices.removeLast()
+        #expect(inputs.id(for: "usb") == nil)
+    }
+
+    @Test func meterIgnoresOldCallbacksAfterStopAndRestart() async throws {
+        let microphone = NoCapture()
+        let meter = InputMeter()
+        meter.start(microphone)
+        let stale = try #require(microphone.onLevel)
+        stale(0.5)
+        for _ in 0..<100 where meter.bars == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        #expect(meter.bars == InputMeter.count / 2 && meter.hasSignal)
+        meter.start(microphone)
+        stale(1)
+        await Task.yield()
+        #expect(meter.bars == 0 && !meter.hasSignal)
+        microphone.onLevel?(2)
+        for _ in 0..<100 where meter.bars == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        #expect(meter.bars == InputMeter.count)
+        meter.stop()
+        microphone.onLevel?(1)
+        await Task.yield()
+        #expect(meter.bars == 0 && !meter.hasSignal)
     }
 
     @Test func ambiguousAndNegativeInstructionsStayLocal() {

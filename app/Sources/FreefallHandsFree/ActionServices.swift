@@ -81,6 +81,16 @@ struct ActionResolution {
         guard goalControl == nil || (automatic && HandsFreeActionBackend.supportsAutomaticTarget(target)) else {
             throw ActionFailure.denied
         }
+        // Navigation is only available in a browser Goal with a fresh
+        // frame-local choice. Reviewed or scripted actions have no such grant.
+        if intent.isWebNavigation {
+            guard automatic, target.usesWebGoals, let goalControl else { throw ActionFailure.denied }
+            switch intent {
+            case .scroll(let direction) where goalControl.label == direction.label: break
+            case .click(let name) where goalControl.label == name: break
+            default: throw ActionFailure.denied
+            }
+        }
         var hint: CGPoint?
         if automatic {
             guard HandsFreeActionBackend.supportsAutomatic(intent), intent.visualQuery == nil else {

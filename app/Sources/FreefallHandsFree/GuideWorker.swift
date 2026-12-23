@@ -40,10 +40,10 @@ struct ActionGateRequest: Encodable, Sendable {
 
     init?(_ intent: ScopedIntent, label: String, point: CGPoint, frame: CapturedFrame) {
         guard let pixel = frame.mapping.toShot(point.x, point.y) else { return nil }
-        switch intent {
-        case .click(let name): kind = "click"; text = name
-        case .type(let literal): kind = "type"; text = literal
-        }
+        let step = SequenceCheck.Step(intent)
+        if case .scroll = intent, step.text != label { return nil }
+        kind = step.kind
+        text = step.text
         self.label = label
         x = pixel.x
         y = pixel.y
@@ -55,6 +55,14 @@ struct ActionGateRequest: Encodable, Sendable {
 private struct SequenceCheck: Encodable, Sendable {
     struct Step: Encodable, Sendable {
         let kind, text: String
+
+        init(_ intent: ScopedIntent) {
+            switch intent {
+            case .click(let name): kind = "click"; text = name
+            case .type(let literal): kind = "type"; text = literal
+            case .scroll(let direction): kind = "scroll"; text = direction.label
+            }
+        }
     }
     let steps: [Step]
 }
@@ -94,12 +102,7 @@ private struct GateDecision: Decodable, Sendable {
     // Screen the entire request before the first capture. A ready reply
     // cannot authorize any action. Each resolved target still needs its own gate.
     func preflight(_ intents: [ScopedIntent]) async -> Bool {
-        let request = SequenceCheck(steps: intents.map {
-            switch $0 {
-            case .click(let name): return .init(kind: "click", text: name)
-            case .type(let literal): return .init(kind: "type", text: literal)
-            }
-        })
+        let request = SequenceCheck(steps: intents.map(SequenceCheck.Step.init))
         let deny = PreflightReply(ready: false)
         let reply = await exchange(request, module: "freefall.handsfree_action_gate", failure: deny, timeout: deny)
         return !Task.isCancelled && reply.ready

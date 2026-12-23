@@ -185,6 +185,58 @@ def test_sequence_preflight_cannot_grant_execution():
         assert preflight(steps + [{"kind": "type", "text": value}]) == {"ready": False}
 
 
+@pytest.mark.parametrize("label,height,dy", [("scroll down", 600, 600), ("scroll up", 1900, -1280)])
+def test_scroll_preflight_then_resolved_local_risk_check(monkeypatch, label, height, dy):
+    calls = []
+    assess = worker.SafetyGate.assess
+
+    async def observe(gate, cmd, **kwargs):
+        verdict = await assess(gate, cmd, **kwargs)
+        calls.append((cmd, kwargs, verdict))
+        return verdict
+
+    monkeypatch.setattr(worker.SafetyGate, "assess", observe)
+    step = {"kind": "scroll", "text": label}
+    assert preflight([step, {"kind": "click", "text": "link: mountain trails"}]) == {"ready": True}
+    assert not calls
+    assert check(**step, label=label, height=height) == {"ok": True}
+    [(cmd, kwargs, verdict)] = calls
+    assert cmd.verb == "scroll" and cmd.args == {"x": 120, "y": 40, "dx": 0, "dy": dy}
+    assert kwargs == {"context": label, "targets": [{"title": label}], "allow_fast": False}
+    assert verdict.backend == "local" and verdict.risk == 0
+
+
+@pytest.mark.parametrize("label", ["scroll left", "down", "scroll Down", "scroll down ", "scroll up 3", "link: lake"])
+def test_scroll_accepts_only_canonical_directions(label):
+    step = {"kind": "scroll", "text": label}
+    assert preflight([step]) == {"ok": False, "error": "invalid"}
+    assert check(**step, label=label) == {"ok": False, "error": "invalid"}
+
+
+def test_bad_scroll_geometry_extra_fields_and_disagreeing_direction():
+    step = {"kind": "scroll", "text": "scroll down"}
+    assert preflight([dict(step, dy=100)]) == {"ok": False, "error": "invalid"}
+    for changes in ({"label": "scroll up"}, {"x": -1}, {"y": True}, {"distance": 100}, {"id": 1}):
+        assert check(**dict(step, label="scroll down") | changes) == {"ok": False, "error": "invalid"}
+
+
+@pytest.mark.parametrize("verdict", [Verdict("allow"), Verdict("allow", risk=0.5, backend="local"), Verdict("deny")])
+def test_scroll_fails_closed_without_explicit_local_zero(monkeypatch, verdict):
+    async def assess(*args, **kwargs):
+        return verdict
+
+    monkeypatch.setattr(worker.SafetyGate, "assess", assess)
+    assert check(kind="scroll", text="scroll up", label="scroll up") == {"ok": False, "error": "unsafe"}
+
+
+def test_link_click_uses_normal_preflight_and_risk_veto():
+    label = "link: mountain trails"
+    assert check(text=label, label=label) == {"ok": True}
+    for label in ("link: buy now", "link: delete account", "link: password"):
+        assert preflight([{"kind": "click", "text": label}]) == {"ready": False}
+        assert not check(text=label, label=label)["ok"]
+
+
 @pytest.mark.parametrize(
     "steps",
     [

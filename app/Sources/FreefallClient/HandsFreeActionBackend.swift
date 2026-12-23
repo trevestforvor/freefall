@@ -3,9 +3,43 @@ import ApplicationServices
 import Carbon
 import FreefallCore
 
+public enum WebScrollDirection: String, Sendable, CaseIterable {
+    case up, down
+    public var label: String { "scroll " + rawValue }
+
+    public init?(label: String) {
+        guard let direction = Self.allCases.first(where: { $0.label == label }) else { return nil }
+        self = direction
+    }
+
+    // Choose one nearby accessibility element, never a global wheel event.
+    // Skip distant, oversized, horizontal or already visible anchors.
+    func distance(to rect: CGRect, in viewport: CGRect) -> CGFloat? {
+        guard !viewport.isEmpty, !rect.isEmpty, rect.height <= viewport.height,
+              rect.minX >= viewport.minX, rect.maxX <= viewport.maxX else { return nil }
+        let beyond = self == .down ? rect.maxY - viewport.maxY : viewport.minY - rect.minY
+        guard beyond > 0, beyond <= viewport.height * 1.1 else { return nil }
+        return abs(beyond - viewport.height * 0.72)
+    }
+
+    func acknowledged(from before: CGRect, to after: CGRect, in viewport: CGRect) -> Bool {
+        guard viewport.contains(after), before.size == after.size, before.minX == after.minX else { return false }
+        return self == .down ? after.minY < before.minY : after.minY > before.minY
+    }
+}
+
 public enum ScopedIntent: Equatable, Sendable {
     case click(String)
     case type(String)
+    case scroll(WebScrollDirection)
+
+    public var isWebNavigation: Bool {
+        switch self {
+        case .scroll: return true
+        case .click(let name): return ScopedActionPolicy.normalized(name).hasPrefix("link: ")
+        case .type: return false
+        }
+    }
 
     public var visualQuery: String? {
         guard case .click(let name) = self, ScopedActionPolicy.valid(self) else { return nil }
@@ -20,6 +54,8 @@ public struct GoalControl: Encodable, Sendable {
     public let label: String
     public let x, y: Int
     public let focused, empty: Bool
+    // A destination stays on the Mac. It cannot be supplied by the planner.
+    var destination: URL? = nil
     fileprivate var binding: GoalBinding? = nil
     private enum CodingKeys: String, CodingKey { case id, label, x, y, focused, empty }
 
@@ -35,7 +71,10 @@ public struct GoalControl: Encodable, Sendable {
     func permits(_ intent: ScopedIntent) -> Bool {
         guard ScopedActionPolicy.automatic(intent) else { return false }
         switch intent {
-        case .click(let name): return ScopedActionPolicy.normalized(name) == label
+        case .scroll(let direction): return direction.label == label && !focused && !empty
+        case .click(let name):
+            return ScopedActionPolicy.normalized(name) == label &&
+                (!intent.isWebNavigation || (destination != nil && destination == binding?.control.link))
         case .type: return focused && empty && ScopedActionPolicy.automaticFields.contains(label)
         }
     }
@@ -140,7 +179,8 @@ enum ScopedActionError: LocalizedError {
         let completed = lastCompleted
         lastCompleted = nil
         try Task.checkCancellation()
-        guard Self.supports(target),
+        guard !intent.isWebNavigation || (automatic && target.usesWebGoals && goalControl?.binding?.page != nil),
+              Self.supports(target),
               ScopedActionPolicy.valid(intent) else { throw ScopedActionError.blocked }
         guard let window = capture.actionWindow(target, frame: frame) else { throw ScopedActionError.changed }
         if let goalControl {
@@ -252,10 +292,12 @@ enum ScopedActionPolicy {
         guard valid(intent) else { return false }
         switch intent {
         case .click(let name):
+            if intent.isWebNavigation { return name == WebGoalPolicy.linkName(String(name.dropFirst(6))) }
             let q = normalized(name)
             if automaticFields.contains(q) { return true }
             let button = q.hasSuffix(" button") ? String(q.dropLast(7)) : q
             return automaticButtons.contains(button)
+        case .scroll: return true
         case .type(let text):
             return text.count <= 120 && !sensitive(text) && text.filter(\.isNumber).count < 4 &&
                 !text.unicodeScalars.contains { $0.properties.isDefaultIgnorableCodePoint }
@@ -272,8 +314,11 @@ enum ScopedActionPolicy {
                 "delete", "discard", "authorize", "subscribe", "upload", "archive", "forwardmessage"]
                 .contains(where: compact.contains) else { return false }
         switch intent {
-        case .type: return !control.button
+        case .scroll(let direction): return control.scroll == direction && control.link == nil && control.name == direction.label
+        case .type: return !control.button && control.link == nil && control.scroll == nil
         case .click(let query):
+            guard control.scroll == nil else { return false }
+            if control.link != nil { return intent.isWebNavigation && query == control.name && control.button }
             let q = normalized(query)
             if control.button {
                 let name = normalized(control.name)
@@ -285,6 +330,7 @@ enum ScopedActionPolicy {
 
     static func valid(_ intent: ScopedIntent) -> Bool {
         switch intent {
+        case .scroll: return true
         case .click(let name): return plain(name, limit: 80) && !sensitive(name)
         case .type(let text): return plain(text, limit: 256) && text.utf8.count <= 1024
         }
@@ -328,8 +374,11 @@ enum ScopedActionPolicy {
         let name: String
         let button: Bool
         let bounds: CGRect
+        var link: URL? = nil
+        var scroll: WebScrollDirection? = nil
         var point: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
         var label: String {
+            if link != nil || scroll != nil { return name }
             let suffix = button ? "button" : "field"
             if name.isEmpty { return "Text field" }
             return name.lowercased().hasSuffix(" " + suffix) ? name : name + " " + suffix
@@ -342,7 +391,8 @@ enum ScopedActionPolicy {
         guard items.indices.contains(index) else { return nil }
         let control = items[index]
         let label = normalized(control.label)
-        guard automaticControl(control, metadata: metadata, for: .click(label)),
+        let intent = control.scroll.map(ScopedIntent.scroll) ?? .click(label)
+        guard automaticControl(control, metadata: metadata, for: intent),
               resolve(label, in: items, hint: nil) == index else { return nil }
         return label
     }
@@ -526,7 +576,8 @@ private actor ScopedAXSession {
     // AXValue, AXSelectedText or a rich text range from an editor.
     private func inspect(_ node: AXNode, in state: State) throws -> Bound? {
         let role = node.role
-        let button = role == "AXButton"
+        let link = page != nil && role == "AXLink"
+        let button = role == "AXButton" || link
         guard button || ["AXTextField", "AXSearchField", "AXTextArea"].contains(role) ||
                 (page != nil && role == "AXComboBox"),
               !Executor.mayBeSecure(node), node.attr(kAXEnabledAttribute) as? Bool == true,
@@ -548,8 +599,21 @@ private actor ScopedAXSession {
             // or identifiers from the page with the planner as trusted names.
             let dom = try attribute(node, "AXDOMIdentifier") as? String ?? ""
             info.name += "\u{1F}" + dom
-            guard page.viewport.contains(visible), rect == visible,
-                  try attribute(node, kAXURLAttribute) == nil,
+            guard page.viewport.contains(visible), rect == visible else { return nil }
+            if link {
+                guard let url = try attribute(node, kAXURLAttribute) as? URL, page.permitsLink(url),
+                      node.actions.contains(kAXPressAction) else { return nil }
+                if name.isEmpty {
+                    let children = node.children
+                    guard children.count == 1, let text = children.first, text.role == "AXStaticText",
+                          text.pid == target.id else { return nil }
+                    name = text.string(kAXValueAttribute) ?? ""
+                }
+                guard let label = WebGoalPolicy.linkName(name) else { return nil }
+                return Bound(node: node, info: info, subrole: subrole,
+                             control: Control(name: label, button: true, bounds: visible, link: url))
+            }
+            guard try attribute(node, kAXURLAttribute) == nil,
                   let canonical = WebGoalPolicy.name(name, role: role, subrole: subrole, metadata: info.name),
                   button || node.isSettable(insertionAttribute)
             else { return nil }
@@ -572,6 +636,14 @@ private actor ScopedAXSession {
         // A covered control or an element under a sheet, web page, menu or
         // transient dialog is not the visible native control that was approved.
         guard let hit = state.app.element(at: bound.control.point) else { throw ScopedActionError.changed }
+        if bound.control.scroll != nil {
+            guard let page else { throw ScopedActionError.blocked }
+            // The anchor is offscreen. Validate its ancestry independently
+            // from the visible preview point, which must hit the same page.
+            try verifyDocument(hit, page)
+            try verifyDocument(bound.node, page)
+            return
+        }
         var cursor = try timed(hit)
         var seen = false
         var seenPage = false
@@ -584,7 +656,8 @@ private actor ScopedAXSession {
             let subrole = try attribute(cursor, kAXSubroleAttribute) as? String ?? ""
             guard !role.isEmpty, !ElementContext.isSecure(role: role, subrole: subrole),
                   ElementContext.layer(role: role, subrole: subrole) == nil,
-                  !["AXMenuBar", "AXMenuItem", "AXLink", "AXBrowser", "AXApplication"].contains(role),
+                  !["AXMenuBar", "AXMenuItem", "AXBrowser", "AXApplication"].contains(role),
+                  role != "AXLink" || (page != nil && bound.control.link != nil && same(cursor, bound.node)),
                   let parent = cursor.parent else { throw ScopedActionError.blocked }
             if role == "AXWebArea" {
                 guard let page, seen, !seenPage, CFEqual(page.root, cursor.element) else {
@@ -646,9 +719,24 @@ private actor ScopedAXSession {
         return selection.location
     }
 
+    private func verifyDocument(_ node: AXNode, _ page: WebGoalPage) throws {
+        var cursor = try timed(node)
+        for _ in 0..<48 {
+            if CFEqual(page.root, cursor.element) { return }
+            let role = cursor.role, subrole = cursor.subrole
+            guard !role.isEmpty, !ElementContext.isSecure(role: role, subrole: subrole),
+                  ElementContext.layer(role: role, subrole: subrole) == nil,
+                  !["AXWebArea", "AXScrollArea", "AXIframe", "AXMenu", "AXToolbar", "AXSheet"].contains(role),
+                  let parent = cursor.parent else { throw ScopedActionError.blocked }
+            cursor = try timed(parent)
+        }
+        throw ScopedActionError.blocked
+    }
+
     private func controls(in state: State) throws -> [Bound] {
         var stack = page.map { [AXNode($0.root)] } ?? [state.window], candidates = [Bound]()
         let deadline = ContinuousClock.now + .seconds(2)
+        var anchors: [WebScrollDirection: (distance: CGFloat, bound: Bound)] = [:]
         var budget = 700
         while let item = stack.popLast() {
             try Task.checkCancellation()
@@ -665,17 +753,35 @@ private actor ScopedAXSession {
                       !["AXIframe", "AXSheet", "AXDialog", "AXMenu"].contains(role) else {
                     throw WebGoalError.unsafe
                 }
-                if role == "AXLink" { continue }
+                if ["AXLink", "AXHeading", "AXStaticText", "AXImage", "AXButton"].contains(role),
+                   let rect = node.frame {
+                    for direction in WebScrollDirection.allCases {
+                        guard let distance = direction.distance(to: rect, in: page.viewport),
+                              distance < (anchors[direction]?.distance ?? .infinity),
+                              same(node.node(kAXWindowAttribute), state.window),
+                              node.actions.contains("AXScrollToVisible") else { continue }
+                        let info = ElementSnapshot(role: role, name: direction.label,
+                            frame: [rect.minX, rect.minY, rect.width, rect.height], enabled: true, pid: target.id)
+                        let viewport = page.viewport
+                        let bounds = CGRect(x: viewport.midX - 2,
+                            y: viewport.minY + viewport.height * (direction == .down ? 0.8 : 0.2) - 2,
+                            width: 4, height: 4)
+                        let control = Control(name: direction.label, button: true, bounds: bounds, scroll: direction)
+                        anchors[direction] = (distance, Bound(node: node, info: info, subrole: subrole, control: control))
+                    }
+                }
             } else if ElementContext.isSecure(role: role, subrole: subrole) || role == "AXWebArea" { continue }
             if ElementContext.layer(role: role, subrole: subrole) != nil { throw ScopedActionError.blocked }
             if let control = try inspect(node, in: state) { candidates.append(control) }
-            if AXNode.textRoles.contains(role) || ["AXButton", "AXStaticText", "AXImage"].contains(role) { continue }
+            if AXNode.textRoles.contains(role) || ["AXButton", "AXLink", "AXStaticText", "AXImage"].contains(role) { continue }
             if let children = try attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
                 guard children.count <= budget else { throw ScopedActionError.unknown }
                 stack += children.map(AXNode.init)
             }
         }
-        return candidates
+        guard page != nil else { return candidates }
+        return WebScrollDirection.allCases.compactMap { anchors[$0]?.bound } +
+            candidates.filter { $0.control.link == nil } + candidates.filter { $0.control.link != nil }
     }
 
     private func emptyField(_ bound: Bound) -> Bool {
@@ -697,11 +803,13 @@ private actor ScopedAXSession {
             let point = bound.control.point
             guard let label = ScopedActionPolicy.goalLabel(at: index, in: items, metadata: bound.info.name),
                   let pixel = mapping.toShot(point.x, point.y),
-                  (try? validateContext(bound, state, for: .click(label))) != nil, uncovered(point) else { continue }
-            let focused = same(state.focus, bound.node)
+                  (try? validateContext(bound, state, for: bound.control.scroll.map(ScopedIntent.scroll) ?? .click(label))) != nil,
+                  uncovered(point) else { continue }
+            let focused = bound.control.link == nil && bound.control.scroll == nil && same(state.focus, bound.node)
             if focused && result.contains(where: { $0.focused }) { throw ScopedActionError.changed }
             var choice = GoalControl(id: result.count + 1, label: label, x: pixel.x, y: pixel.y,
                                      focused: focused, empty: emptyField(bound))
+            choice.destination = bound.control.link
             choice.binding = GoalBinding(batch: batch, page: page, window: state.window.element, focus: state.focus?.element,
                                          element: bound.node.element, info: bound.info,
                                          subrole: bound.subrole, control: bound.control)
@@ -716,7 +824,9 @@ private actor ScopedAXSession {
         guard let old = goal.binding, CFEqual(old.window, state.window.element),
               same(old.focus.map(AXNode.init), state.focus), CFEqual(old.element, bound.node.element),
               old.info == bound.info, old.subrole == bound.subrole, old.control == bound.control,
-              goal.focused == same(state.focus, bound.node), goal.empty == emptyField(bound) else {
+              goal.destination == bound.control.link,
+              goal.focused == (bound.control.link == nil && bound.control.scroll == nil && same(state.focus, bound.node)),
+              goal.empty == emptyField(bound) else {
             throw ScopedActionError.changed
         }
     }
@@ -742,6 +852,11 @@ private actor ScopedAXSession {
                 guard caret == 0 else { throw ScopedActionError.notEmpty }
                 try verifyLength(bound, 0)
             }
+        case .scroll(let direction):
+            guard page != nil, goal != nil,
+                  let chosen = try controls(in: state).first(where: { $0.control.scroll == direction })
+            else { throw ScopedActionError.changed }
+            bound = chosen
         case .click(let name):
             let candidates = try controls(in: state)
             guard let index = ScopedActionPolicy.resolve(name, in: candidates.map(\.control), hint: hint) else {
@@ -769,7 +884,14 @@ private actor ScopedAXSession {
     func issue(_ piece: String?, input: InputStamp, check: @MainActor () -> Bool) async throws {
         try Task.checkCancellation()
         let state = try current()
-        guard let old = selected, let bound = try inspect(old.node, in: state),
+        guard let old = selected else { throw ScopedActionError.changed }
+        let fresh: Bound?
+        if let direction = old.control.scroll {
+            fresh = try controls(in: state).first(where: { $0.control.scroll == direction })
+        } else {
+            fresh = try inspect(old.node, in: state)
+        }
+        guard let bound = fresh, same(old.node, bound.node),
               ElementCheck.changed(old.info, bound.info) == nil, old.subrole == bound.subrole,
               old.control == bound.control else { throw ScopedActionError.changed }
         if piece == nil { try verifyPriorField(state) }
@@ -789,7 +911,25 @@ private actor ScopedAXSession {
         // A timeout or failed read-back is ambiguous. Never replay a write
         // or fall back to simulated key events or another attribute.
         let node = bound.node
-        if let piece, let caret {
+        if let direction = bound.control.scroll {
+            guard let page, piece == nil, intent == .scroll(direction), let rect = node.frame,
+                  [rect.minX, rect.minY, rect.width, rect.height] == bound.info.frame else {
+                throw ScopedActionError.changed
+            }
+            try page.verify()
+            try Task.checkCancellation()
+            guard await check(), !Task.isCancelled, node.perform("AXScrollToVisible") else {
+                throw ScopedActionError.uncertain
+            }
+            let deadline = ContinuousClock.now + .milliseconds(850)
+            repeat {
+                try await Task.sleep(for: .milliseconds(40))
+                guard await check() else { throw ScopedActionError.interrupted }
+                _ = try current()
+                if let moved = node.frame, direction.acknowledged(from: rect, to: moved, in: page.viewport) { return }
+            } while ContinuousClock.now < deadline
+            throw ScopedActionError.uncertain
+        } else if let piece, let caret {
             if webField {
                 // Chromium can acknowledge AXSelectedText without inserting.
                 // Use AXValue only on a freshly verified, still-empty web

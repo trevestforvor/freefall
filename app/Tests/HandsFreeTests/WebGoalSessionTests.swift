@@ -11,6 +11,10 @@ import Testing
                              name: "Browser", bundleID: "com.google.Chrome")
     var address = "https://catalog.invalid/search"
     var tab: pid_t = 501
+    var selectedTab: pid_t = 650
+    var choices: (() -> [GoalControl])?
+    var reply: ((GoalRequest) -> GoalReply)?
+    var onCommit: ((ScopedIntent) -> Void)?
     var rect = CGRect(x: -540, y: 170, width: 470, height: 210)
     var waitForRead = false
     var waitForPlan = false
@@ -26,7 +30,8 @@ import Testing
     func snapshot() async -> WebGoalPage {
         checks += 1
         let page = WebGoalPage(target: target, window: AXUIElementCreateApplication(500),
-                               root: AXUIElementCreateApplication(tab), address: address, viewport: rect)
+                               root: AXUIElementCreateApplication(tab), address: address, viewport: rect,
+                               tab: AXUIElementCreateApplication(selectedTab))
         if waitForRead {
             waitForRead = false
             await withCheckedContinuation { readPending = $0 }
@@ -36,11 +41,13 @@ import Testing
 
     func start() -> DesktopActions {
         let services = ActionServices(resolve: { [self] intent, app, _, frame, context in
-            #expect(app == target && context.automatic && context.goalControl?.label == "grid view button")
-            let point = frame.mapping.toGlobal(260, 300)
-            return ResolvedAction(point: CGPoint(x: point.x, y: point.y), label: "grid view button") { valid, _ in
+            #expect(app == target && context.automatic)
+            let choice = try #require(context.goalControl)
+            let point = frame.mapping.toGlobal(Double(choice.x), Double(choice.y))
+            return ResolvedAction(point: CGPoint(x: point.x, y: point.y), label: choice.label) { valid, _ in
                 try #require(valid())
                 self.commits.append(intent)
+                self.onCommit?(intent)
                 return 1
             }
         }, allows: { _ in true }, locate: { _ in
@@ -55,6 +62,7 @@ import Testing
         }, discoverPage: { [self] app, _, _, page in
             #expect(app == target && page.target == target)
             if navigateDuringCapture { address += "#other" }
+            if let choices { return choices() }
             return empty ? [] : [GoalControl(id: 1, label: "grid view button", x: 260, y: 300,
                                               focused: false, empty: false)]
         }, plan: { [self] request in
@@ -63,6 +71,7 @@ import Testing
                 waitForPlan = false
                 return await withCheckedContinuation { planPending = $0 }
             }
+            if let reply { return reply(request) }
             return request.history.isEmpty ? GoalReply(action: "click", id: 1) : GoalReply(action: "done")
         })
         let actions = DesktopActions(services: services, capture: surface.source(), review: ReviewProbe(),
@@ -159,5 +168,133 @@ import Testing
         h.planPending?.resume(returning: GoalReply(action: "click", id: 1))
         try await wait { actions.phase == .off }
         #expect(h.sessions == 1 && h.requests.count == 1 && h.commits.isEmpty && h.surface.captures == 1)
+    }
+
+    private func choice(_ name: String, destination: String? = nil) -> GoalControl {
+        var control = GoalControl(id: 1, label: name, x: 260, y: 300, focused: false, empty: false)
+        control.destination = destination.flatMap { URL(string: $0) }
+        return control
+    }
+
+    @Test func navigationRequiresAnAutomaticBrowserGoalAndMatchingChoice() async throws {
+        let h = PageHarness(), capture = h.surface.source()
+        let services = ActionServices(resolve: { _, _, _, _, _ in
+            Issue.record("An unauthorized navigation reached the resolver")
+            throw ActionFailure.denied
+        }, allows: { _ in true }, locate: { _ in GuideReply(error: "invalid") })
+        for target in [h.target, h.surface.target] {
+            let frame = try await capture.capture(target)
+            for intent: ScopedIntent in [.click("link: trails"), .scroll(.down)] {
+                let valid = choice(intent == .scroll(.down) ? "scroll down" : "link: trails")
+                for automatic in [true, false] {
+                    for control in [nil, valid, choice("grid view button")] {
+                        if target.usesWebGoals && automatic && control?.label == valid.label { continue }
+                        await #expect(throws: ActionFailure.denied) {
+                            try await services.prepare(intent, target: target, capture: capture, frame: frame,
+                                                       automatic: automatic, goalControl: control)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func scrollAndTwoLinksStayInOneGoalWithFreshFrames() async throws {
+        let h = PageHarness()
+        let mountain = "https://catalog.invalid/mountains", summit = "https://catalog.invalid/summit"
+        let routes = [choice("scroll down"), choice("link: mountain trails", destination: mountain),
+                      choice("link: summit guide", destination: summit)]
+        h.choices = { [unowned h] in h.commits.count < routes.count ? [routes[h.commits.count]] : [] }
+        h.reply = { request in
+            guard let first = request.controls.first else { return GoalReply(action: "done") }
+            return GoalReply(action: first.label == "scroll down" ? "scroll" : "click", id: 1)
+        }
+        h.onCommit = { [unowned h] intent in
+            if case .click = intent {
+                h.address = h.commits.count == 2 ? mountain : summit
+                h.tab += 1
+            }
+        }
+        let actions = h.start()
+        defer { actions.end() }
+        actions.speechBegan()
+        actions.receive("Scroll down and open Mountain trails then Summit guide", correction: false)
+        try await wait { actions.phase == .ready }
+        #expect(h.sessions == 1 && actions.completedSteps == 3 && h.surface.captures == 4)
+        #expect(h.commits == [.scroll(.down), .click("link: mountain trails"), .click("link: summit guide")])
+        #expect(h.requests.map { $0.history.count } == [0, 1, 2, 3])
+        #expect(h.requests.last?.controls.isEmpty == true)
+    }
+
+    @Test func stopAndCorrectionDuringCommittedLinkLoadNeverReplayTheClick() async throws {
+        for outcome in ["stop", "correct", "changed tab"] {
+            let h = PageHarness()
+            let address = "https://catalog.invalid/mountains"
+            let link = choice("link: mountain trails", destination: address)
+            h.choices = { [unowned h] in h.commits.isEmpty ? [link] : [choice("grid view button")] }
+            h.reply = { request in
+                GoalReply(action: request.task == "Open Mountain trails" ? "click" : "done",
+                          id: request.task == "Open Mountain trails" ? 1 : nil)
+            }
+            h.onCommit = { [unowned h] _ in
+                h.address = address
+                h.tab += 1
+                h.waitForRead = true
+            }
+            let actions = h.start()
+            defer { actions.end() }
+            actions.speechBegan()
+            actions.receive("Open Mountain trails", correction: false)
+            try await wait { h.readPending != nil }
+            actions.speechBegan()
+            if outcome == "stop" {
+                actions.cancel()
+            } else {
+                if outcome == "changed tab" { h.selectedTab += 1 }
+                actions.receive("Actually, show the grid", correction: true)
+            }
+            h.readPending?.resume()
+            try await wait { actions.phase == (outcome == "changed tab" ? .off : .ready) }
+            try await Task.sleep(for: .milliseconds(40))
+            #expect(h.sessions == 1 && h.commits == [.click("link: mountain trails")])
+            #expect(h.requests.count == (outcome == "correct" ? 2 : 1))
+            if outcome == "correct" {
+                #expect(h.requests.last?.task == "show the grid" && h.requests.last?.history.isEmpty == true)
+            }
+        }
+    }
+
+    @Test func aCorrectionAfterTypingRequiresAVerifiedNewPage() async throws {
+        for navigates in [false, true] {
+            let h = PageHarness()
+            h.choices = { [unowned h] in
+                if h.commits.count == 2 { return [choice("grid view button")] }
+                return [GoalControl(id: 1, label: "search field", x: 260, y: 300, focused: true, empty: h.commits.isEmpty),
+                        GoalControl(id: 2, label: "search button", x: 360, y: 300, focused: false, empty: false)]
+            }
+            h.reply = { request in
+                if request.task == "show the grid" { return GoalReply(action: "done") }
+                return request.history.isEmpty ? GoalReply(action: "type", id: 1, text: "blue sky") :
+                    GoalReply(action: "click", id: 2)
+            }
+            h.onCommit = { [unowned h] intent in
+                if case .click = intent {
+                    if navigates { h.address += "?q=blue+sky"; h.tab += 1 }
+                    h.waitForRead = true
+                }
+            }
+            let actions = h.start()
+            defer { actions.end() }
+            actions.speechBegan()
+            actions.receive("Search for blue sky", correction: false)
+            try await wait { h.readPending != nil }
+            actions.speechBegan()
+            actions.receive("Actually, show the grid", correction: true)
+            h.readPending?.resume()
+            try await wait { actions.phase == .ready }
+            #expect(h.commits == [.type("blue sky"), .click("search button")])
+            #expect(h.requests.count == (navigates ? 3 : 2))
+            if navigates { #expect(h.requests.last?.task == "show the grid") }
+        }
     }
 }

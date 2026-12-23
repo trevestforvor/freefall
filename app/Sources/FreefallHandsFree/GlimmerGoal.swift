@@ -23,6 +23,39 @@ struct GoalReply: Decodable, Sendable {
     var error: String?
 }
 
+extension GoalReply {
+    // JSONDecoder normally ignores unknown fields. Reject e.g. a second
+    // action, URL, scroll distance or coordinates in the worker reply.
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: Key.self)
+        let keys = Set(values.allKeys.map(\.stringValue))
+        if keys == ["error"] {
+            error = try values.decode(String.self, forKey: Key(stringValue: "error"))
+            return
+        }
+        action = try values.decode(String.self, forKey: Key(stringValue: "action"))
+        switch action {
+        case "done", "blocked":
+            guard keys == ["action"] else { throw GoalFailure.invalid }
+        case "scroll", "click":
+            guard keys == ["action", "id"] else { throw GoalFailure.invalid }
+            id = try values.decode(Int.self, forKey: Key(stringValue: "id"))
+        case "type":
+            guard keys == ["action", "id", "text"] else { throw GoalFailure.invalid }
+            id = try values.decode(Int.self, forKey: Key(stringValue: "id"))
+            text = try values.decode(String.self, forKey: Key(stringValue: "text"))
+        default: throw GoalFailure.invalid
+        }
+    }
+}
+
 enum GoalFailure: LocalizedError {
     case unsafe, unsupported, invalid, repeated, limit, timeout, offline, unavailable
     var errorDescription: String? {
@@ -49,7 +82,7 @@ enum GoalFailure: LocalizedError {
     }
 }
 
-/// One short-lived user request. The worker can propose one native control
+/// One short-lived user request. The worker can propose one control
 /// from this observation. It cannot supply coordinates, a second command or
 /// an alternative string to type. Local validation is independent of the model.
 struct GlimmerGoal {
@@ -60,6 +93,7 @@ struct GlimmerGoal {
     }
 
     static let limit = 5
+    private static let scrollLimit = 3
     let task: String
     private(set) var history: [GoalStep] = []
 
@@ -92,9 +126,16 @@ struct GlimmerGoal {
         controls.count <= 24 && Set(controls.map(\.label)).count == controls.count &&
         controls.filter(\.focused).count <= 1 &&
         controls.enumerated().allSatisfy { index, control in
-            control.id == index + 1 && control.label == control.label.lowercased() &&
-            (control.label.hasSuffix(" field") || (control.label.hasSuffix(" button") && !control.empty)) &&
-            HandsFreeActionBackend.supportsAutomatic(.click(control.label))
+            let label = control.label
+            guard control.id == index + 1, label == label.lowercased() else { return false }
+            if let direction = WebScrollDirection(label: label) {
+                return !control.empty && !control.focused && HandsFreeActionBackend.supportsAutomatic(.scroll(direction))
+            }
+            // The backend checks link titles against the same canonical
+            // policy used for discovery, including sensitive navigation.
+            guard HandsFreeActionBackend.supportsAutomatic(.click(label)) else { return false }
+            if label.hasPrefix("link: ") { return !control.empty && !control.focused }
+            return label.hasSuffix(" field") || (label.hasSuffix(" button") && !control.empty)
         }
     }
 
@@ -115,12 +156,27 @@ struct GlimmerGoal {
         guard let verb = reply.action, let id = reply.id,
               let control = controls.first(where: { $0.id == id }) else { throw GoalFailure.invalid }
         let step = GoalStep(action: verb, label: control.label)
-        guard !history.contains(step) else { throw GoalFailure.repeated }
+        guard verb == "scroll" || !history.contains(step) else { throw GoalFailure.repeated }
 
         let intent: ScopedIntent
         switch verb {
+        case "scroll":
+            guard reply.text == nil, let direction = WebScrollDirection(label: control.label) else {
+                throw GoalFailure.invalid
+            }
+            // Only a link transition starts a fresh page. Other actions
+            // don't make it safe to ping-pong between the same two views.
+            for previous in history.reversed() {
+                if previous.label.hasPrefix("link: ") { break }
+                if previous.action == "scroll", previous != step { throw GoalFailure.repeated }
+            }
+            if history.count >= Self.scrollLimit && history.suffix(Self.scrollLimit).allSatisfy({ $0 == step }) {
+                throw GoalFailure.repeated
+            }
+            intent = .scroll(direction)
         case "click":
-            guard reply.text == nil, !(control.focused && control.label.hasSuffix(" field")) else {
+            guard reply.text == nil, WebScrollDirection(label: control.label) == nil,
+                  !(control.focused && control.label.hasSuffix(" field")) else {
                 throw GoalFailure.invalid
             }
             if Self.queryFields.contains(control.label) && (!control.empty || !matchesCue(for: control.label)) {
@@ -136,7 +192,7 @@ struct GlimmerGoal {
             }
             intent = .click(control.label)
         case "type":
-            guard control.label.hasSuffix(" field"), control.focused, control.empty,
+            guard !control.label.hasPrefix("link: "), control.label.hasSuffix(" field"), control.focused, control.empty,
                   !history.contains(where: { $0.action == "type" }),
                   history.isEmpty || history.last == GoalStep(action: "click", label: control.label),
                   let literal = reply.text, permitsInsertion(literal, into: control.label) else {

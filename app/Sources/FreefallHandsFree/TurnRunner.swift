@@ -117,7 +117,11 @@ struct Suggestion: Decodable, Equatable {
 
     func speechBegan() {
         interrupt()
-        message = "Listening for a direction…"
+        message = "Listening for a color…"
+    }
+
+    func unaddressed() {
+        message = "I heard speech. Try “Freefall, point to blue” or “Click on the green button.”"
     }
 
     func recognize(_ text: String, correction: Bool) {
@@ -126,7 +130,7 @@ struct Suggestion: Decodable, Equatable {
             return
         }
         guard let target = Target(instruction: text) else {
-            message = "Say one color, blue or green."
+            message = "Say one color. Try “Freefall, point to blue.”"
             return
         }
         request(target)

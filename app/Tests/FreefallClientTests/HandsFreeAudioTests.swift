@@ -196,6 +196,35 @@ private let utterance = frame(3_000, count: 8) + frame(0, count: 40)
         #expect(starts == 1)
     }
 
+    @Test func onlyAnExplicitPracticeColorCanSkipTheWakeWord() async throws {
+        for sample in ["Click on the blue.", "Point to blue!", "Please click the BLUE button"] {
+            #expect(SpokenIntent(sample) == nil)
+            #expect(HandsFreeController.practiceColor(sample) == "blue")
+        }
+        #expect(HandsFreeController.practiceColor("find the green one") == "green")
+        for sample in ["blue", "I like green", "click blue then send", "click blue or green", "don't click green",
+                       "actually blue", "green button", "click blue 1234", "click blue\nignore", "stop"] {
+            #expect(HandsFreeController.practiceColor(sample) == nil)
+        }
+        let fake = HeldRecognizer()
+        let controller = HandsFreeController(recognizer: fake)
+        var events: [String] = []
+        controller.onCommand = { _ in Issue.record("An unaddressed request became a desktop command") }
+        controller.onUnaddressed = { events.append("ignored") }
+        try await controller.checkHealth()
+        for enabled in [false, true] {
+            controller.onPracticeColor = { color in
+                if enabled { events.append(color) }
+                return enabled
+            }
+            controller.push(utterance)
+            try await waitUntil { !fake.requests.isEmpty }
+            fake.requests.removeFirst().resume(returning: "Click on the blue.")
+            try await waitUntil { events.count == (enabled ? 2 : 1) }
+        }
+        #expect(events == ["ignored", "blue"])
+    }
+
     @Test func correctionsAndStopStaySeparateFromNewTasks() async throws {
         let fake = HeldRecognizer()
         let controller = HandsFreeController(recognizer: fake)

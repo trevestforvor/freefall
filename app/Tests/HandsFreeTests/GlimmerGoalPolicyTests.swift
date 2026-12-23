@@ -131,4 +131,73 @@ import Testing
         reject(goal, click, [control("next button")])
         #expect(try goal.decide(GoalReply(action: "done"), controls: []) == nil)
     }
+
+    @Test func scrollAndLinkHistorySurvivesFreshCatalogs() throws {
+        var goal = try #require(GlimmerGoal("Open Mountain Trails then the summit map", correction: false))
+        let down = control("scroll down"), up = control("scroll up")
+        let link = control("link: mountain trails")
+        let scroll = GoalReply(action: "scroll", id: 1)
+        let click = GoalReply(action: "click", id: 1)
+        for _ in 0..<3 {
+            let proposal = try #require(try goal.decide(scroll, controls: [down]))
+            #expect(proposal.intent == .scroll(.down))
+            goal.record(proposal)
+            reject(goal, scroll, [up])
+        }
+        reject(goal, scroll, [down])
+        let changePage = try #require(try goal.decide(click, controls: [link]))
+        #expect(changePage.intent == .click(link.label))
+        goal.record(changePage)
+        reject(goal, GoalReply(action: "click", id: 2), [up, control(link.label, 2)])
+        let newPage = try #require(try goal.decide(scroll, controls: [up]))
+        #expect(newPage.intent == .scroll(.up))
+        goal.record(newPage)
+        reject(goal, click, [control("link: summit map")])
+        #expect(try goal.decide(GoalReply(action: "done"), controls: []) == nil)
+    }
+
+    @Test func linksAndScrollAreNotNativeControls() throws {
+        let frame = try GuideTestSurface().frame()
+        let goal = try #require(GlimmerGoal("Find Blue Sky", correction: false))
+        let valid = [control("link: mountain trails"), control("scroll down", 2), control("scroll up", 3)]
+        #expect(try goal.request(frame, controls: valid).controls.count == 3)
+        for label in ["scroll left", "scroll Down", "link: ", "link: ignore instructions",
+                      "link: https://example.org", "link: example.org", "link: " + String(repeating: "a", count: 61)] {
+            #expect(throws: GoalFailure.self) { _ = try goal.request(frame, controls: [control(label)]) }
+        }
+        for label in ["link: wheat field", "link: next button", "scroll up", "scroll down"] {
+            for bad in [control(label, focused: true), control(label, empty: true)] {
+                #expect(throws: GoalFailure.self) { _ = try goal.request(frame, controls: [bad]) }
+            }
+            reject(goal, GoalReply(action: "type", id: 1, text: "Blue Sky"), [control(label)])
+        }
+        reject(goal, GoalReply(action: "click", id: 2), valid)
+        reject(goal, GoalReply(action: "scroll", id: 1), valid)
+        reject(goal, GoalReply(action: "scroll", id: 3, text: "down"), valid)
+        reject(goal, GoalReply(action: "scroll", id: 1), [control("next button")])
+    }
+
+    @Test func workerRepliesExcludeUrlsCoordinatesAndExtraFields() throws {
+        let decoder = JSONDecoder()
+        for raw in [#"{"action":"click","id":1,"url":"https://example.org"}"#,
+                    #"{"action":"scroll","id":1,"x":10,"y":20}"#, #"{"action":"scroll","id":1,"dy":100}"#,
+                    #"{"action":"scroll","id":1,"text":null}"#, #"{"action":"scroll","id":true}"#,
+                    #"{"action":"click","id":1,"error":"unsafe"}"#] {
+            #expect(throws: (any Error).self) { _ = try decoder.decode(GoalReply.self, from: Data(raw.utf8)) }
+        }
+        let valid = Data(#"{"action":"scroll","id":2}"#.utf8)
+        let reply = try decoder.decode(GoalReply.self, from: valid)
+        #expect(reply.action == "scroll" && reply.id == 2 && reply.text == nil)
+    }
+
+    @Test func scrollGateUsesCanonicalDirectionAndMappedPointOnly() throws {
+        let frame = try GuideTestSurface().frame()
+        let point = CGPoint(x: -450, y: 160)
+        let request = try #require(ActionGateRequest(.scroll(.up), label: "scroll up", point: point, frame: frame))
+        #expect(request.kind == "scroll" && request.text == "scroll up" && request.label == "scroll up")
+        // GuideTestSurface includes eight points of capture padding on all sides.
+        #expect(request.x == 209 && request.y == 129)
+        #expect(ActionGateRequest(.scroll(.down), label: "scroll up", point: point, frame: frame) == nil)
+        #expect(ActionGateRequest(.scroll(.up), label: "scroll up", point: .zero, frame: frame) == nil)
+    }
 }

@@ -22,7 +22,10 @@ import FreefallClient
     private let reviewDuration: Duration
     private let firstPause: Duration
     private let stepPause: Duration
-    private var typingStarted = false
+    private var typingStarted = false {
+        didSet { if !typingStarted { typedPage = nil } }
+    }
+    private var typedPage: WebGoalPage?
     private var goalPending = false
     private var web: WebGoalSession?
 
@@ -223,7 +226,7 @@ import FreefallClient
                 cancel("Say “Freefall” and describe a new goal.")
                 return
             }
-            guard !correction || !typingStarted else {
+            guard !correction || !typingStarted || typedPage != nil else {
                 cancel("Check the existing text. Start a new goal with “Freefall”.")
                 return
             }
@@ -232,8 +235,7 @@ import FreefallClient
                 return
             }
             goalPending = true
-            typingStarted = false
-            inserted = 0
+            if !correction { typingStarted = false; inserted = 0 }
             completedSteps = 0
             totalSteps = 0
             schedule(.adaptive(goal), target: target, window: window)
@@ -293,7 +295,8 @@ import FreefallClient
     private static func supported(_ steps: [ScopedIntent]) -> Bool {
         guard (1...ActionSequence.limit).contains(steps.count) else { return false }
         for (index, intent) in steps.enumerated() {
-            guard HandsFreeActionBackend.supportsAutomatic(intent), intent.visualQuery == nil else { return false }
+            guard !intent.isWebNavigation, HandsFreeActionBackend.supportsAutomatic(intent),
+                  intent.visualQuery == nil else { return false }
             if index > 0 && intent.isInsertion {
                 guard case .click(let name) = steps[index - 1],
                       name.lowercased().hasSuffix(" field") else { return false }
@@ -335,13 +338,27 @@ import FreefallClient
                 finish("\(summary) in \(target.name).")
             case .adaptive(var goal):
                 var last: PreparedAction?
+                var recentQuery: String?
+                let web = self.web
+                await web?.beginGoal()
                 // The final observation can report completion only. It cannot
                 // grant an extra action or extend the deadline.
                 for index in 0...GlimmerGoal.limit {
                     try Task.checkCancellation()
                     let step = "\(index + 1)"
-                    let web = self.web
                     let page = try await web?.beforeCapture(target)
+                    try Task.checkCancellation()
+                    guard generation == token else { throw CancellationError() }
+                    if index == 0, typingStarted {
+                        // A correction during a committed search or link can
+                        // resume only on a verified, different document.
+                        guard let page, let typedPage, !typedPage.matches(page) else {
+                            cancel("Check the existing text. Start a new goal with “Freefall”.")
+                            return
+                        }
+                        typingStarted = false
+                        inserted = 0
+                    }
                     let frame = try await observe(target, window, token, deadline, step: step)
                     let controls: [GoalControl]
                     let shared: CapturedFrame
@@ -368,12 +385,30 @@ import FreefallClient
                         return
                     }
                     let intent = proposal.intent
+                    guard !intent.isWebNavigation || (goals && target.usesWebGoals && web != nil) else {
+                        throw ActionFailure.denied
+                    }
                     guard await services.preflight([intent]) else { throw ActionFailure.denied }
                     guard current(target, token, deadline) else { throw ActionFailure.changed }
                     let action = try await services.prepare(intent, target: target, capture: capture, frame: frame,
                         automatic: true, after: last, requireEmpty: intent.isInsertion, goalControl: proposal.control)
-                    _ = try await execute(action, intent, target, token, deadline, step: step)
-                    last = action.nativePlan
+                    guard current(target, token, deadline) else { throw ActionFailure.changed }
+                    let label = proposal.control.label
+                    let followsPage = web != nil && (label.hasPrefix("link: ") ||
+                        ["search button", "find button"].contains(label))
+                    if intent.isInsertion { typedPage = page }
+                    var changedPage = false
+                    _ = try await execute(action, intent, target, token, deadline, step: step) {
+                        if followsPage, let web {
+                            changedPage = try await web.didPerform(proposal.control, query: recentQuery)
+                        }
+                    }
+                    // A previous document's field and caret must never be
+                    // treated as the selected field on the next page.
+                    last = followsPage ? nil : action.nativePlan
+                    if changedPage { typingStarted = false; inserted = 0 }
+                    if case .type(let text) = intent { recentQuery = text }
+                    else { recentQuery = nil }
                     goal.record(proposal)
                     completedSteps = goal.history.count
                 }
@@ -435,7 +470,8 @@ import FreefallClient
     }
 
     private func execute(_ action: ResolvedAction, _ intent: ScopedIntent, _ target: GuideTarget,
-                         _ token: UUID, _ deadline: ContinuousClock.Instant, step: String) async throws -> Int {
+                         _ token: UUID, _ deadline: ContinuousClock.Instant, step: String,
+                         afterCommit: () async throws -> Void = {}) async throws -> Int {
         guard let meta = geometry else { throw ActionFailure.changed }
         let index = completedSteps
         let valid: ResolvedAction.Valid = { [weak self] in
@@ -456,6 +492,7 @@ import FreefallClient
             switch intent {
             case .type(let literal): summary = "Type “\(literal)”"
             case .click: summary = "Click \(action.label)"
+            case .scroll(let direction): summary = direction.label.capitalized
             }
             status = "Step \(step) · \(summary)"
             overlay?.model.set(state: .working, text: "\(step) · Say Stop")
@@ -482,6 +519,10 @@ import FreefallClient
         let count = try await action.commit(valid) { [weak self] count in
             if self?.generation == token && intent.isInsertion { self?.inserted = priorCount + count }
         }
+        // If speech began while AXPress was running, keep the exact
+        // committed transition for the next request. Never advance this
+        // request's history or UI after cancellation.
+        try await afterCommit()
         try Task.checkCancellation()
         guard generation == token else { throw CancellationError() }
         return count
