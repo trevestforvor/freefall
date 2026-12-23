@@ -13,6 +13,46 @@ public enum ScopedIntent: Equatable, Sendable {
     }
 }
 
+/// Frame-local choices only. A model sees canonical names and screenshot
+/// points. The issuing backend requires the original, unencoded binding.
+public struct GoalControl: Encodable, Sendable {
+    public let id: Int
+    public let label: String
+    public let x, y: Int
+    public let focused, empty: Bool
+    fileprivate var binding: GoalBinding? = nil
+    private enum CodingKeys: String, CodingKey { case id, label, x, y, focused, empty }
+
+    init(id: Int, label: String, x: Int, y: Int, focused: Bool, empty: Bool) {
+        self.id = id
+        self.label = label
+        self.x = x
+        self.y = y
+        self.focused = focused
+        self.empty = empty
+    }
+
+    func permits(_ intent: ScopedIntent) -> Bool {
+        guard ScopedActionPolicy.automatic(intent) else { return false }
+        switch intent {
+        case .click(let name): return ScopedActionPolicy.normalized(name) == label
+        case .type: return focused && empty && ScopedActionPolicy.automaticFields.contains(label)
+        }
+    }
+}
+
+/// These AX identities are immutable and used solely for CFEqual on the
+/// executor actor. All AX reads and mutations use freshly resolved controls.
+private struct GoalBinding: @unchecked Sendable {
+    let batch: UUID
+    let window: AXUIElement
+    let focus: AXUIElement?
+    let element: AXUIElement
+    let info: ElementSnapshot
+    let subrole: String
+    let control: ScopedActionPolicy.Control
+}
+
 /// An opaque, single-use proposal. No pixels, field contents or element
 /// handles are exposed to the caller or sent to a model.
 public struct PreparedAction {
@@ -47,6 +87,8 @@ enum ScopedActionError: LocalizedError {
     public var progress: ((Int) -> Void)?
     private var ticket: UUID?
     private var lastCompleted: UUID?
+    private var catalog: (batch: UUID, source: ObjectIdentifier, target: GuideTarget, window: GuideWindow,
+                          seq: UInt32, mapping: Mapping)?
     private var running = false
 
     public init() {}
@@ -59,14 +101,39 @@ enum ScopedActionError: LocalizedError {
         supports(target) && ScopedActionPolicy.automaticApp(target.bundleID)
     }
 
-    public static func supportsAutomatic(_ intent: ScopedIntent) -> Bool {
+    nonisolated public static func supportsAutomatic(_ intent: ScopedIntent) -> Bool {
         ScopedActionPolicy.automatic(intent)
+    }
+
+    /// Discovery retires old choices, but leaves the preceding successful
+    /// action available to the focus/caret continuity check in prepare().
+    public func goalControls(target: GuideTarget, capture: HandsFreeGuideCapture,
+                             frame: CapturedFrame) async throws -> [GoalControl] {
+        guard !running else { throw ScopedActionError.interrupted }
+        ticket = nil
+        catalog = nil
+        try Task.checkCancellation()
+        guard Self.supportsAutomaticTarget(target) else { throw ScopedActionError.blocked }
+        guard frame.cropped, frame.windows == 1, let window = capture.actionWindow(target, frame: frame)
+        else { throw ScopedActionError.changed }
+        let batch = UUID()
+        catalog = (batch, ObjectIdentifier(capture), target, window, frame.seq, frame.mapping)
+        // A read-only session has no executable intent or ticket.
+        let session = ScopedAXSession(target: target, window: window, intent: .click(""),
+                                      automatic: true, requireEmpty: false)
+        let choices = try await session.discover(mapping: frame.mapping, batch: batch)
+        try Task.checkCancellation()
+        guard catalog?.batch == batch, capture.isCurrent(target, frame: frame) else { throw ScopedActionError.changed }
+        return choices
     }
 
     public func prepare(_ intent: ScopedIntent, target: GuideTarget, capture: HandsFreeGuideCapture,
                         frame: CapturedFrame, hint: CGPoint?, automatic: Bool = false,
-                        after: PreparedAction? = nil, requireEmpty: Bool = false) async throws -> PreparedAction {
+                        after: PreparedAction? = nil, requireEmpty: Bool = false,
+                        goalControl: GoalControl? = nil) async throws -> PreparedAction {
         guard !running else { throw ScopedActionError.interrupted }
+        let discovery = catalog
+        catalog = nil
         ticket = nil
         let completed = lastCompleted
         lastCompleted = nil
@@ -74,6 +141,15 @@ enum ScopedActionError: LocalizedError {
         guard Self.supports(target),
               ScopedActionPolicy.valid(intent) else { throw ScopedActionError.blocked }
         guard let window = capture.actionWindow(target, frame: frame) else { throw ScopedActionError.changed }
+        if let goalControl {
+            guard automatic, hint == nil, goalControl.permits(intent) else { throw ScopedActionError.blocked }
+            guard let discovery, discovery.batch == goalControl.binding?.batch,
+                  discovery.source == ObjectIdentifier(capture), discovery.target == target,
+                  discovery.window == window, frame.cropped, frame.windows == 1,
+                  discovery.seq == frame.seq, discovery.mapping == frame.mapping else {
+                throw ScopedActionError.changed
+            }
+        }
         if automatic {
             guard hint == nil, Self.supportsAutomatic(intent),
                   ScopedActionPolicy.automaticApp(target.bundleID) else { throw ScopedActionError.blocked }
@@ -89,8 +165,8 @@ enum ScopedActionError: LocalizedError {
         let id = UUID()
         ticket = id
         let session = ScopedAXSession(target: target, window: window, intent: intent,
-                                      automatic: automatic, requireEmpty: requireEmpty)
-        let proposal = try await session.prepare(hint: hint, after: after?.session)
+                                      automatic: automatic, requireEmpty: requireEmpty || goalControl != nil)
+        let proposal = try await session.prepare(hint: hint, after: after?.session, goal: goalControl)
         try Task.checkCancellation()
         guard ticket == id, capture.isCurrent(target, frame: frame) else { throw ScopedActionError.changed }
         var metadata = frame
@@ -253,6 +329,17 @@ enum ScopedActionPolicy {
             if name.isEmpty { return "Text field" }
             return name.lowercased().hasSuffix(" " + suffix) ? name : name + " " + suffix
         }
+    }
+
+    /// Screen labels are derived exclusively from the automatic vocabulary.
+    /// A duplicate in the native tree is ambiguous even if one copy is covered.
+    static func goalLabel(at index: Int, in items: [Control], metadata: String) -> String? {
+        guard items.indices.contains(index) else { return nil }
+        let control = items[index]
+        let label = normalized(control.label)
+        guard automaticControl(control, metadata: metadata, for: .click(label)),
+              resolve(label, in: items, hint: nil) == index else { return nil }
+        return label
     }
 
     static func visualDescription(_ text: String) -> String? {
@@ -443,8 +530,8 @@ private actor ScopedAXSession {
         return Bound(node: node, info: info, subrole: subrole, control: control)
     }
 
-    private func validateContext(_ bound: Bound, _ state: State) throws {
-        if automatic && !ScopedActionPolicy.automaticControl(bound.control, metadata: bound.info.name, for: intent) {
+    private func validateContext(_ bound: Bound, _ state: State, for candidate: ScopedIntent? = nil) throws {
+        if automatic && !ScopedActionPolicy.automaticControl(bound.control, metadata: bound.info.name, for: candidate ?? intent) {
             throw ScopedActionError.blocked
         }
         // A covered control or an element under a sheet, web page, menu or
@@ -515,7 +602,74 @@ private actor ScopedAXSession {
         return selection.location
     }
 
-    func prepare(hint: CGPoint?, after: ScopedAXSession?) async throws -> Control {
+    private func controls(in state: State) throws -> [Bound] {
+        var stack = [state.window], candidates = [Bound]()
+        let deadline = ContinuousClock.now + .seconds(2)
+        var budget = 700
+        while let item = stack.popLast() {
+            try Task.checkCancellation()
+            budget -= 1
+            guard budget >= 0, ContinuousClock.now < deadline else { throw ScopedActionError.unknown }
+            let node = try timed(item)
+            let role = node.role
+            let subrole = try attribute(node, kAXSubroleAttribute) as? String ?? ""
+            guard !role.isEmpty else { throw ScopedActionError.changed }
+            if ElementContext.isSecure(role: role, subrole: subrole) || role == "AXWebArea" { continue }
+            if ElementContext.layer(role: role, subrole: subrole) != nil { throw ScopedActionError.blocked }
+            if let control = try inspect(node, in: state) { candidates.append(control) }
+            if AXNode.textRoles.contains(role) || ["AXButton", "AXStaticText", "AXImage"].contains(role) { continue }
+            if let children = try attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+                guard children.count <= budget else { throw ScopedActionError.unknown }
+                stack += children.map(AXNode.init)
+            }
+        }
+        return candidates
+    }
+
+    private func emptyField(_ bound: Bound) -> Bool {
+        guard !bound.control.button else { return false }
+        do { try verifyLength(bound, 0); return true }
+        catch { return false }
+    }
+
+    func discover(mapping: Mapping, batch: UUID) throws -> [GoalControl] {
+        let state = try current()
+        initial = state
+        let candidates = try controls(in: state)
+        let items = candidates.map(\.control)
+        var result: [GoalControl] = []
+        let deadline = ContinuousClock.now + .seconds(2)
+        for (index, bound) in candidates.enumerated() {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw ScopedActionError.unknown }
+            let point = bound.control.point
+            guard let label = ScopedActionPolicy.goalLabel(at: index, in: items, metadata: bound.info.name),
+                  let pixel = mapping.toShot(point.x, point.y),
+                  (try? validateContext(bound, state, for: .click(label))) != nil, uncovered(point) else { continue }
+            let focused = same(state.focus, bound.node)
+            if focused && result.contains(where: { $0.focused }) { throw ScopedActionError.changed }
+            var choice = GoalControl(id: result.count + 1, label: label, x: pixel.x, y: pixel.y,
+                                     focused: focused, empty: emptyField(bound))
+            choice.binding = GoalBinding(batch: batch, window: state.window.element, focus: state.focus?.element,
+                                         element: bound.node.element, info: bound.info,
+                                         subrole: bound.subrole, control: bound.control)
+            result.append(choice)
+            if result.count == 24 { break }
+        }
+        _ = try current()
+        return result
+    }
+
+    private func verifyGoal(_ goal: GoalControl, _ bound: Bound, _ state: State) throws {
+        guard let old = goal.binding, CFEqual(old.window, state.window.element),
+              same(old.focus.map(AXNode.init), state.focus), CFEqual(old.element, bound.node.element),
+              old.info == bound.info, old.subrole == bound.subrole, old.control == bound.control,
+              goal.focused == same(state.focus, bound.node), goal.empty == emptyField(bound) else {
+            throw ScopedActionError.changed
+        }
+    }
+
+    func prepare(hint: CGPoint?, after: ScopedAXSession?, goal: GoalControl?) async throws -> Control {
         if let after {
             priorField = await after.completedField()
             // A button that happens to move focus is not a field selection.
@@ -537,30 +691,21 @@ private actor ScopedAXSession {
                 try verifyLength(bound, 0)
             }
         case .click(let name):
-            var stack = [state.window], candidates = [Bound]()
-            let deadline = ContinuousClock.now + .seconds(2)
-            var budget = 700
-            while let item = stack.popLast() {
-                try Task.checkCancellation()
-                budget -= 1
-                guard budget >= 0, ContinuousClock.now < deadline else { throw ScopedActionError.unknown }
-                let node = try timed(item)
-                let role = node.role
-                let subrole = try attribute(node, kAXSubroleAttribute) as? String ?? ""
-                guard !role.isEmpty else { throw ScopedActionError.changed }
-                if ElementContext.isSecure(role: role, subrole: subrole) || role == "AXWebArea" { continue }
-                if ElementContext.layer(role: role, subrole: subrole) != nil { throw ScopedActionError.blocked }
-                if let control = try inspect(node, in: state) { candidates.append(control) }
-                if AXNode.textRoles.contains(role) || ["AXButton", "AXStaticText", "AXImage"].contains(role) { continue }
-                if let children = try attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
-                    guard children.count <= budget else { throw ScopedActionError.unknown }
-                    stack += children.map(AXNode.init)
-                }
-            }
+            let candidates = try controls(in: state)
             guard let index = ScopedActionPolicy.resolve(name, in: candidates.map(\.control), hint: hint) else {
                 throw ScopedActionError.unknown
             }
             bound = candidates[index]
+        }
+        if let goal {
+            if case .type = intent {
+                // A duplicate or replacement field appearing during inference
+                // invalidates the formerly unambiguous choice.
+                let items = try controls(in: state)
+                guard let index = ScopedActionPolicy.resolve(goal.label, in: items.map(\.control), hint: nil),
+                      same(items[index].node, bound.node) else { throw ScopedActionError.changed }
+            }
+            try verifyGoal(goal, bound, state)
         }
         try validateContext(bound, state)
         guard uncovered(bound.control.point) else { throw ScopedActionError.changed }

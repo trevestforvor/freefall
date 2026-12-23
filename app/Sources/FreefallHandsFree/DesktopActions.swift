@@ -9,6 +9,7 @@ import FreefallClient
     @Published private(set) var phase: Phase = .off
     @Published private(set) var status = "Choose an app for Actions."
     @Published private(set) var automatic = false
+    @Published private(set) var goals = false
     @Published private(set) var completedSteps = 0
     @Published private(set) var totalSteps = 0
     var entered: Bool { phase != .off && phase != .switching }
@@ -22,6 +23,12 @@ import FreefallClient
     private let firstPause: Duration
     private let stepPause: Duration
     private var typingStarted = false
+    private var goalPending = false
+
+    private enum Program {
+        case fixed([ScopedIntent])
+        case adaptive(GlimmerGoal)
+    }
     private var tap: UserInputTap?
     private var overlay: OverlayController?
     private var renderer: HandsFreeGuide?
@@ -55,17 +62,19 @@ import FreefallClient
         self.stepPause = stepPause
     }
 
-    func begin(_ selected: GuideTarget, automatic: Bool = false) {
+    func begin(_ selected: GuideTarget, automatic: Bool = false, goals: Bool = false) {
         end()
-        guard HandsFreeActionBackend.supports(selected),
+        guard !goals || automatic, HandsFreeActionBackend.supports(selected),
               !automatic || HandsFreeActionBackend.supportsAutomaticTarget(selected) else {
             onStop?("Actions are unavailable in this app. Microphone off.")
             return
         }
         self.automatic = automatic
+        self.goals = goals
         target = selected
         phase = .switching
-        status = "Bring \(selected.name) forward to start \(automatic ? "hands-free steps" : "reviewed actions")."
+        let mode = goals ? "Glimmer Goals" : (automatic ? "hands-free steps" : "reviewed actions")
+        status = "Bring \(selected.name) forward to start \(mode)."
     }
 
     func checkFocus() -> Bool {
@@ -84,7 +93,8 @@ import FreefallClient
                 overlay = panel
                 panel.show()
             }
-            ready(automatic ? "Hands-free steps in \(target.name). Say “Freefall, search for blue sky.”" :
+            ready(goals ? "Glimmer Goals in \(target.name). Say “Freefall” followed by your goal." :
+                  automatic ? "Hands-free steps in \(target.name). Say “Freefall, search for blue sky.”" :
                   "Listening in \(target.name). Say “Freefall, click…” or “Freefall, type…”")
         }
         guard window == id, monitorOK else { return false }
@@ -124,9 +134,14 @@ import FreefallClient
         return true
     }
 
-    private var micLabel: String { automatic ? "Auto steps · Mic on" : "Actions · Mic on" }
+    private var micLabel: String {
+        goals ? "Goals · Mic on" : (automatic ? "Auto steps · Mic on" : "Actions · Mic on")
+    }
 
     private func ready(_ message: String, say: Bool = false) {
+        goalPending = false
+        expiry?.cancel()
+        expiry = nil
         phase = .ready
         status = message
         overlay?.model.set(state: .listening, text: micLabel)
@@ -146,6 +161,8 @@ import FreefallClient
         phase = .off
         invalidate()
         automatic = false
+        goals = false
+        goalPending = false
         completedSteps = 0
         totalSteps = 0
         typingStarted = false
@@ -180,8 +197,8 @@ import FreefallClient
         completedSteps = 0
         totalSteps = 0
         phase = .hearing
-        status = "Listening for an action…"
-        overlay?.model.set(state: .listening, text: automatic ? "Auto steps · Listening" : "Actions · Listening")
+        status = goals ? "Listening for a goal…" : "Listening for an action…"
+        overlay?.model.set(state: .listening, text: goals ? "Goals · Listening" : (automatic ? "Auto steps · Listening" : "Actions · Listening"))
     }
 
     func unaddressed() {
@@ -198,6 +215,27 @@ import FreefallClient
     func receive(_ text: String, correction: Bool) {
         guard phase == .hearing, let target, let window,
               capture.currentWindowID(target) == window, monitorOK else { return }
+        if goals {
+            guard !correction || goalPending else {
+                cancel("Say “Freefall” and describe a new goal.")
+                return
+            }
+            guard !correction || !typingStarted else {
+                cancel("Check the existing text. Start a new goal with “Freefall”.")
+                return
+            }
+            guard let goal = GlimmerGoal(text, correction: correction) else {
+                cancel("Try a short goal without sensitive details.")
+                return
+            }
+            goalPending = true
+            typingStarted = false
+            inserted = 0
+            completedSteps = 0
+            totalSteps = 0
+            schedule(.adaptive(goal), target: target, window: window)
+            return
+        }
         let prior = previous.flatMap { ContinuousClock.now - $0.time <= .seconds(30) ? $0.verb : nil }
         let steps: [ScopedIntent]
         if automatic {
@@ -224,17 +262,28 @@ import FreefallClient
         completedSteps = 0
         totalSteps = steps.count
         remember(steps[0])
+        schedule(.fixed(steps), target: target, window: window)
+    }
+
+    private func schedule(_ program: Program, target: GuideTarget, window: CGWindowID) {
         phase = .planning
         status = "Checking the selected window and request…"
         overlay?.model.set(state: .working, text: automatic ? "Checking steps" : "Checking action")
         let old = work
         let token = generation
-        let deadline = ContinuousClock.now + .seconds(30)
+        let deadline = ContinuousClock.now + .seconds(goals ? 75 : 30)
+        if goals {
+            expiry = Task { [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard let self, !Task.isCancelled, self.generation == token, self.goalPending else { return }
+                self.cancel(GoalFailure.timeout.localizedDescription)
+            }
+        }
         work = Task { [weak self] in
             await old?.value
             guard let self, self.generation == token, !Task.isCancelled else { return }
             defer { if self.generation == token { self.work = nil } }
-            await self.run(steps, target: target, window: window, token: token, deadline: deadline)
+            await self.run(program, target: target, window: window, token: token, deadline: deadline)
         }
     }
 
@@ -254,109 +303,165 @@ import FreefallClient
         previous = (intent.isInsertion ? .type("") : .click(""), .now)
     }
 
-    private func run(_ steps: [ScopedIntent], target: GuideTarget, window: CGWindowID, token: UUID,
+    private func run(_ program: Program, target: GuideTarget, window: CGWindowID, token: UUID,
                      deadline: ContinuousClock.Instant) async {
         do {
-            if automatic {
-                guard await services.preflight(steps) else { throw ActionFailure.denied }
-            }
-            var last: PreparedAction?
-            for (index, intent) in steps.enumerated() {
-                if index > 0 {
-                    phase = .planning
+            switch program {
+            case .fixed(let steps):
+                if automatic {
+                    guard await services.preflight(steps) else { throw ActionFailure.denied }
+                }
+                var last: PreparedAction?
+                for (index, intent) in steps.enumerated() {
+                    try Task.checkCancellation()
                     remember(intent)
-                    try await Task.sleep(for: HandsFreeActionBackend.settleTime)
-                }
-                try Task.checkCancellation()
-                guard generation == token, monitorOK, capture.currentWindowID(target) == window,
-                      !automatic || ContinuousClock.now < deadline else { throw ActionFailure.changed }
-                if let geometry, !capture.isCurrent(target, frame: geometry) { throw ActionFailure.changed }
-                let step = "\(index + 1) of \(steps.count)"
-                if automatic {
-                    status = "Checking step \(step)…"
-                    overlay?.model.set(state: .working, text: "Checking \(step)")
-                }
-                let previousDisplay = geometry?.display
-                // Each capture invalidates the preceding frame. Avoid checking
-                // a retired sequence number from the focus watchdog.
-                geometry = nil
-                let frame = try await capture.capture(target)
-                try Task.checkCancellation()
-                guard generation == token, capture.currentWindowID(target) == window, monitorOK,
-                      previousDisplay == nil || previousDisplay == frame.display else { throw ActionFailure.changed }
-                var meta = frame
-                meta.jpeg = Data()
-                geometry = meta
-                let action = try await services.prepare(intent, target: target, capture: capture, frame: frame,
-                    automatic: automatic, after: last, requireEmpty: automatic && steps.count > 1 && intent.isInsertion)
-                let valid: ResolvedAction.Valid = { [weak self] in
-                    guard let self else { return false }
-                    return self.generation == token && !Task.isCancelled && self.target == target &&
-                        self.window == window && self.monitorOK && (!self.automatic || ContinuousClock.now < deadline) &&
-                        self.capture.isCurrent(target, frame: meta)
-                }
-                guard valid(), let pixel = meta.mapping.toShot(action.point.x, action.point.y) else {
-                    throw ActionFailure.changed
-                }
-                if let renderer {
-                    guard renderer.present(x: pixel.x, y: pixel.y, answer: nil, mapping: meta.mapping) else {
-                        throw ActionFailure.changed
-                    }
-                }
-                if automatic {
-                    phase = .acting
-                    let summary: String
-                    switch intent {
-                    case .type(let literal): summary = "Type “\(literal)”"
-                    case .click: summary = "Click \(action.label)"
-                    }
-                    status = "Step \(step) · \(summary)"
-                    overlay?.model.set(state: .working, text: "\(step) · Say Stop")
-                    overlay?.model.transcript(summary)
-                    try await Task.sleep(for: index == 0 ? firstPause : stepPause)
-                } else {
-                    let preview = ActionPreview(id: token, app: target.name, label: action.label, intent: intent,
-                        point: action.point, expires: .now + reviewDuration, alreadyInserted: inserted)
-                    let accepted = await requestApproval(preview, token: token, target: target)
-                    guard generation == token, !Task.isCancelled else { return }
-                    guard accepted else { cancel("Action cancelled."); return }
-                    guard valid(), ContinuousClock.now < preview.expires else { throw ActionFailure.expired }
-                    phase = .acting
-                    status = intent.isInsertion ? "Inserting text…" : "Clicking \(action.label)…"
-                    overlay?.model.set(state: .working, text: intent.isInsertion ? "Typing · Say Stop" : "Clicking")
-                }
-                renderer?.clear()
-                // Allow the preview to leave the window stack before the
-                // executor runs the final unobstructed hit and focus checks.
-                try await Task.sleep(for: .milliseconds(120))
-                guard valid() else { throw ActionFailure.changed }
-                if intent.isInsertion { typingStarted = true }
-                let priorCount = automatic ? inserted : 0
-                let count = try await action.commit(valid) { [weak self] count in
-                    if self?.generation == token && intent.isInsertion { self?.inserted = priorCount + count }
-                }
-                try Task.checkCancellation()
-                guard generation == token else { return }
-                completedSteps = index + 1
-                if automatic { last = action.nativePlan }
-                if index == steps.count - 1 {
-                    geometry = nil
-                    if automatic {
-                        previous = nil
-                        inserted = 0
-                        typingStarted = false
-                        let summary = steps.count == 1 ? "Completed one step" : "Completed all \(steps.count) steps"
-                        ready("\(summary) in \(target.name).", say: true)
-                    } else {
+                    let step = "\(index + 1) of \(steps.count)"
+                    let frame = try await observe(target, window, token, deadline, step: step)
+                    let action = try await services.prepare(intent, target: target, capture: capture, frame: frame,
+                        automatic: automatic, after: last, requireEmpty: automatic && steps.count > 1 && intent.isInsertion)
+                    let count = try await execute(action, intent, target, token, deadline, step: step)
+                    completedSteps = index + 1
+                    if automatic { last = action.nativePlan }
+                    if !automatic {
+                        geometry = nil
                         ready(intent.isInsertion ? "Inserted \(count) characters." : "Clicked \(action.label).", say: true)
+                        return
                     }
                 }
+                let summary = steps.count == 1 ? "Completed one step" : "Completed all \(steps.count) steps"
+                finish("\(summary) in \(target.name).")
+            case .adaptive(var goal):
+                var last: PreparedAction?
+                // The final observation can report completion only. It cannot
+                // grant an extra action or extend the deadline.
+                for index in 0...GlimmerGoal.limit {
+                    try Task.checkCancellation()
+                    let step = "\(index + 1)"
+                    let frame = try await observe(target, window, token, deadline, step: step)
+                    let controls = try await services.discover(target, capture, frame)
+                    guard current(target, token, deadline) else { throw ActionFailure.changed }
+                    let request = try goal.request(frame, controls: controls)
+                    status = index == 0 ? "Glimmer is planning in \(target.name)…" :
+                        "Glimmer is checking the result of step \(index)…"
+                    overlay?.model.set(state: .working, text: index == 0 ? "Glimmer · Planning" : "Checking result")
+                    let reply = await services.plan(request)
+                    guard current(target, token, deadline) else { throw ActionFailure.changed }
+                    guard let proposal = try goal.decide(reply, controls: controls) else {
+                        totalSteps = completedSteps
+                        finish(index == 0 ? "Glimmer found the goal already met. Check the window." :
+                            "Glimmer reports the goal is complete. Check the result.")
+                        return
+                    }
+                    let intent = proposal.intent
+                    guard await services.preflight([intent]) else { throw ActionFailure.denied }
+                    guard current(target, token, deadline) else { throw ActionFailure.changed }
+                    let action = try await services.prepare(intent, target: target, capture: capture, frame: frame,
+                        automatic: true, after: last, requireEmpty: intent.isInsertion, goalControl: proposal.control)
+                    _ = try await execute(action, intent, target, token, deadline, step: step)
+                    last = action.nativePlan
+                    goal.record(proposal)
+                    completedSteps = goal.history.count
+                }
+                throw GoalFailure.limit
             }
         } catch {
             guard generation == token, !Task.isCancelled else { return }
             let message = (error as? LocalizedError)?.errorDescription ?? "Action stopped. Please check the window."
             cancel(message)
         }
+    }
+
+    private func finish(_ message: String) {
+        geometry = nil
+        previous = nil
+        inserted = 0
+        typingStarted = false
+        ready(message, say: true)
+    }
+
+    private func observe(_ target: GuideTarget, _ window: CGWindowID, _ token: UUID,
+                         _ deadline: ContinuousClock.Instant, step: String) async throws -> CapturedFrame {
+        phase = .planning
+        if completedSteps > 0 { try await Task.sleep(for: HandsFreeActionBackend.settleTime) }
+        try Task.checkCancellation()
+        guard generation == token, monitorOK, capture.currentWindowID(target) == window,
+              !automatic || ContinuousClock.now < deadline else { throw ActionFailure.changed }
+        if let geometry, !capture.isCurrent(target, frame: geometry) { throw ActionFailure.changed }
+        if automatic {
+            status = goals ? "Checking the selected window…" : "Checking step \(step)…"
+            overlay?.model.set(state: .working, text: goals ? "Goals · Checking" : "Checking \(step)")
+        }
+        let previousDisplay = geometry?.display
+        // Each capture invalidates the preceding frame. Avoid checking
+        // a retired sequence number from the focus watchdog.
+        geometry = nil
+        let frame = try await capture.capture(target)
+        try Task.checkCancellation()
+        guard generation == token, capture.currentWindowID(target) == window, monitorOK,
+              previousDisplay == nil || previousDisplay == frame.display else { throw ActionFailure.changed }
+        var meta = frame
+        meta.jpeg = Data()
+        geometry = meta
+        return frame
+    }
+
+    private func current(_ target: GuideTarget, _ token: UUID, _ deadline: ContinuousClock.Instant) -> Bool {
+        guard generation == token, !Task.isCancelled, self.target == target, let geometry,
+              let window, monitorOK, !automatic || ContinuousClock.now < deadline else { return false }
+        return capture.currentWindowID(target) == window && capture.isCurrent(target, frame: geometry)
+    }
+
+    private func execute(_ action: ResolvedAction, _ intent: ScopedIntent, _ target: GuideTarget,
+                         _ token: UUID, _ deadline: ContinuousClock.Instant, step: String) async throws -> Int {
+        guard let meta = geometry else { throw ActionFailure.changed }
+        let index = completedSteps
+        let valid: ResolvedAction.Valid = { [weak self] in
+            guard let self, self.geometry?.seq == meta.seq else { return false }
+            return self.current(target, token, deadline)
+        }
+        guard valid(), let pixel = meta.mapping.toShot(action.point.x, action.point.y) else {
+            throw ActionFailure.changed
+        }
+        if let renderer {
+            guard renderer.present(x: pixel.x, y: pixel.y, answer: nil, mapping: meta.mapping) else {
+                throw ActionFailure.changed
+            }
+        }
+        if automatic {
+            phase = .acting
+            let summary: String
+            switch intent {
+            case .type(let literal): summary = "Type “\(literal)”"
+            case .click: summary = "Click \(action.label)"
+            }
+            status = "Step \(step) · \(summary)"
+            overlay?.model.set(state: .working, text: "\(step) · Say Stop")
+            overlay?.model.transcript(summary)
+            try await Task.sleep(for: index == 0 ? firstPause : stepPause)
+        } else {
+            let preview = ActionPreview(id: token, app: target.name, label: action.label, intent: intent,
+                point: action.point, expires: .now + reviewDuration, alreadyInserted: inserted)
+            let accepted = await requestApproval(preview, token: token, target: target)
+            guard generation == token, !Task.isCancelled else { throw CancellationError() }
+            guard accepted else { cancel("Action cancelled."); throw CancellationError() }
+            guard valid(), ContinuousClock.now < preview.expires else { throw ActionFailure.expired }
+            phase = .acting
+            status = intent.isInsertion ? "Inserting text…" : "Clicking \(action.label)…"
+            overlay?.model.set(state: .working, text: intent.isInsertion ? "Typing · Say Stop" : "Clicking")
+        }
+        renderer?.clear()
+        // Allow the preview to leave the window stack before the
+        // executor runs the final unobstructed hit and focus checks.
+        try await Task.sleep(for: .milliseconds(120))
+        guard valid() else { throw ActionFailure.changed }
+        if intent.isInsertion { typingStarted = true }
+        let priorCount = automatic ? inserted : 0
+        let count = try await action.commit(valid) { [weak self] count in
+            if self?.generation == token && intent.isInsertion { self?.inserted = priorCount + count }
+        }
+        try Task.checkCancellation()
+        guard generation == token else { throw CancellationError() }
+        return count
     }
 
     private func requestApproval(_ preview: ActionPreview, token: UUID, target: GuideTarget) async -> Bool {

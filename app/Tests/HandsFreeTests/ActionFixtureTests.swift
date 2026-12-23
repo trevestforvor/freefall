@@ -40,7 +40,21 @@ import Testing
         try await exercise(interrupt: true, voice: voice, automatic: true)
     }
 
-    @MainActor private func exercise(interrupt: Bool, voice: URL? = nil, automatic: Bool = false) async throws {
+    /// The opt-in worker can see this disposable fixture only. No microphone,
+    /// other app, arbitrary transcript, alternate provider or review callback.
+    @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["FREEFALL_GOAL_FIXTURE"] == "1" &&
+        ProcessInfo.processInfo.environment["FREEFALL_GOAL_WAV_DIR"] != nil))
+    func spokenGlimmerGoals() async throws {
+        _ = NSApplication.shared
+        try #require(CGPreflightScreenCaptureAccess() && AXIsProcessTrusted())
+        let dir = try #require(ProcessInfo.processInfo.environment["FREEFALL_GOAL_WAV_DIR"])
+        let voice = URL(fileURLWithPath: dir, isDirectory: true)
+        try await exercise(interrupt: false, voice: voice, automatic: true, goals: true)
+        try await exercise(interrupt: true, voice: voice, automatic: true, goals: true)
+    }
+
+    @MainActor private func exercise(interrupt: Bool, voice: URL? = nil, automatic: Bool = false,
+                                     goals: Bool = false) async throws {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let root = folder.deletingLastPathComponent()
@@ -127,12 +141,26 @@ import Testing
         if let voice {
             let review = ReviewProbe(panel: automatic ? nil : ActionReview())
             var services = ActionServices.local(checkout: root)
+            var decisions: [String] = []
+            if goals {
+                let planner = services.plan
+                services.plan = { request in
+                    let task = request.task.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    guard current(), ["show me results for blue sky", "find green hills"].contains(task),
+                          request.controls.allSatisfy({ ["search button", "search field"].contains($0.label) })
+                    else { return GoalReply(error: "invalid") }
+                    let reply = await planner(request)
+                    decisions.append(reply.action ?? reply.error ?? "invalid")
+                    return reply
+                }
+            }
             if automatic {
                 // Never allow an unexpected transcript to target anything
                 // beyond the fixed controls in this fresh child process.
                 let resolve = services.resolve
                 services.resolve = { intent, target, source, frame, context in
                     guard current(), target == fixture, source === capture, context.automatic, context.hint == nil,
+                          (context.goalControl != nil) == goals,
                           frame.cropped, frame.windows == 1, capture.isCurrent(fixture, frame: frame) else {
                         throw ScopedActionError.changed
                     }
@@ -159,10 +187,10 @@ import Testing
             }
             let actions = DesktopActions(services: services, capture: capture, review: review, desktopUI: true)
             let session = VoiceSession(runner: TurnRunner(), mic: NoCapture(), checkout: root, actions: actions)
-            session.mode = .actions
+            session.mode = goals ? .goals : .actions
             defer { session.disarm() }
             try await session.controller.checkHealth()
-            actions.begin(fixture, automatic: automatic)
+            actions.begin(fixture, automatic: automatic, goals: goals)
             try #require(actions.checkFocus() && actions.entered)
 
             @MainActor func wait(_ predicate: () -> Bool) async throws {
@@ -183,6 +211,43 @@ import Testing
                     }
                     try #require(!session.controller.isClassifying)
                 }
+            }
+
+            if goals {
+                @MainActor func goalPhase(_ phase: DesktopActions.Phase) async throws {
+                    let deadline = ContinuousClock.now + .seconds(78)
+                    while actions.entered && actions.phase != phase && actions.phase != .ready &&
+                            ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                    try #require(current() && actions.phase == phase,
+                                 "Goal stopped after \(decisions). \(actions.status)")
+                }
+                try await speak("goal")
+                if interrupt {
+                    try await goalPhase(.acting)
+                    try await speak("stop")
+                    try await goalPhase(.ready)
+                    try #require(matches("search-field", "") && matches("result-label", "No search yet"))
+                    try await speak("goal")
+                    try await goalPhase(.acting)
+                    if decisions.last == "click" {
+                        // Let the first click land. Replace the goal while the
+                        // next step is pending, before it can insert any text.
+                        try await wait { actions.completedSteps == 1 && actions.phase == .planning }
+                        try #require(app.focused?.identifier == "search-field" && matches("search-field", ""))
+                    }
+                    try await speak("correction")
+                }
+                try await goalPhase(.ready)
+                try #require(actions.completedSteps >= 2 && actions.completedSteps <= 3 &&
+                             decisions.last == "done" && decisions.suffix(3) == ["type", "click", "done"],
+                             "Unexpected goal history \(decisions). \(actions.status)")
+                let literal = try #require(control("search-field")?.value)
+                try #require(literal.lowercased() == (interrupt ? "green hills" : "blue sky"))
+                try #require(matches("result-label", "Results for " + literal))
+                try #require(review.previews.isEmpty && matches("send-state", "Not sent"))
+                return
             }
 
             if automatic {

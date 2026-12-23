@@ -12,7 +12,7 @@ codesign --force --timestamp=none --sign - "$app"
 case "${1:-guide}" in
   guide) FREEFALL_GUIDE_FIXTURE=1 sh app/scripts/test.sh --filter HandsFreeFixtureTests ;;
   actions) FREEFALL_ACTION_FIXTURE=1 sh app/scripts/test.sh --filter ActionFixtureTests ;;
-  speech|sequences)
+  speech|sequences|goals)
     dir=$(mktemp -d)
     trap 'rm -f "$dir"/*.aiff "$dir"/*.wav; rmdir "$dir"' EXIT
     sample() {
@@ -20,7 +20,11 @@ case "${1:-guide}" in
       afconvert -f WAVE -d LEI16@16000 -c 1 "$dir/$1.aiff" "$dir/$1.wav"
     }
     sample stop "Stop."
-    if [ "$1" = sequences ]; then
+    if [ "$1" = goals ]; then
+      sample goal "Freefall, show me results for blue sky."
+      sample correction "Actually, find green hills."
+      FREEFALL_GOAL_WAV_DIR="$dir" FREEFALL_GOAL_FIXTURE=1 sh app/scripts/test.sh --filter spokenGlimmerGoals
+    elif [ "$1" = sequences ]; then
       sample search "Freefall, search for blue sky."
       sample chain "Freefall, click the search field, then type: blue sky, then click the search button."
       sample correction "Actually, search for green hills."
@@ -33,5 +37,5 @@ case "${1:-guide}" in
       FREEFALL_ACTION_WAV_DIR="$dir" FREEFALL_ACTION_FIXTURE=1 sh app/scripts/test.sh --filter ActionFixtureTests
     fi
     ;;
-  *) echo "Usage: sh scripts/test_handsfree_fixture.sh [guide|actions|speech|sequences]" >&2; exit 2 ;;
+  *) echo "Usage: sh scripts/test_handsfree_fixture.sh [guide|actions|speech|sequences|goals]" >&2; exit 2 ;;
 esac

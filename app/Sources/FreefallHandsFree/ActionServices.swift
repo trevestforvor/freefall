@@ -2,7 +2,7 @@ import Foundation
 import FreefallClient
 
 /// Only the native resolver can construct the production commit closure.
-/// A model may indicate a location. It cannot choose a verb or produce text to insert.
+/// The planner has no execution path outside this resolver and the local gate.
 struct ResolvedAction {
     typealias Valid = @MainActor () -> Bool
     typealias Progress = @MainActor (Int) -> Void
@@ -33,6 +33,7 @@ struct ActionResolution {
     let automatic: Bool
     let after: PreparedAction?
     let requireEmpty: Bool
+    let goalControl: GoalControl?
 }
 
 @MainActor struct ActionServices {
@@ -43,11 +44,17 @@ struct ActionResolution {
 
     var preflight: @MainActor ([ScopedIntent]) async -> Bool = { _ in false }
 
+    var discover: @MainActor (GuideTarget, HandsFreeGuideCapture, CapturedFrame) async throws -> [GoalControl] = {
+        _, _, _ in throw GoalFailure.unsupported
+    }
+    var plan: @MainActor (GoalRequest) async -> GoalReply = { _ in GoalReply(error: "config") }
+
     static func local(checkout: URL? = nil) -> Self {
         let backend = HandsFreeActionBackend()
         return Self(resolve: { intent, target, capture, frame, context in
             let plan = try await backend.prepare(intent, target: target, capture: capture, frame: frame,
-                hint: context.hint, automatic: context.automatic, after: context.after, requireEmpty: context.requireEmpty)
+                hint: context.hint, automatic: context.automatic, after: context.after, requireEmpty: context.requireEmpty,
+                goalControl: context.goalControl)
             return ResolvedAction(point: plan.point, label: plan.label, nativePlan: plan) { valid, progress in
                 backend.progress = { count in progress(count) }
                 defer { backend.progress = nil }
@@ -55,14 +62,19 @@ struct ActionResolution {
             }
         }, allows: { await GuideWorker(root: checkout).allowsReview($0) },
            locate: { await GuideWorker(root: checkout).run($0) },
-           preflight: { await GuideWorker(root: checkout).preflight($0) })
+           preflight: { await GuideWorker(root: checkout).preflight($0) },
+           discover: { try await backend.goalControls(target: $0, capture: $1, frame: $2) },
+           plan: { await GuideWorker(root: checkout).plan($0) })
     }
 
     func prepare(_ intent: ScopedIntent, target: GuideTarget, capture: HandsFreeGuideCapture,
                  frame: CapturedFrame, automatic: Bool = false, after: PreparedAction? = nil,
-                 requireEmpty: Bool = false) async throws -> ResolvedAction {
+                 requireEmpty: Bool = false, goalControl: GoalControl? = nil) async throws -> ResolvedAction {
         guard HandsFreeActionBackend.supports(target), capture.isCurrent(target, frame: frame) else {
             throw ActionFailure.changed
+        }
+        guard goalControl == nil || (automatic && HandsFreeActionBackend.supportsAutomaticTarget(target)) else {
+            throw ActionFailure.denied
         }
         var hint: CGPoint?
         if automatic {
@@ -70,8 +82,7 @@ struct ActionResolution {
                 throw ActionFailure.denied
             }
         } else if case .click = intent, let description = intent.visualQuery {
-            // Only the closed vocabulary of visual descriptors can reach Olares.
-            // Never forward a dictation or prior transcript in Actions mode.
+            // Reviewed Actions share only the closed vocabulary of visual descriptors.
             let request = GuideRequest("Point to the \(description).", previous: nil, frame: frame)
             let reply = await locate(request)
             try Task.checkCancellation()
@@ -84,7 +95,8 @@ struct ActionResolution {
         guard capture.isCurrent(target, frame: frame) else { throw ActionFailure.changed }
         var meta = frame
         meta.jpeg = Data()
-        let context = ActionResolution(hint: hint, automatic: automatic, after: after, requireEmpty: requireEmpty)
+        let context = ActionResolution(hint: hint, automatic: automatic, after: after, requireEmpty: requireEmpty,
+                                       goalControl: goalControl)
         let action = try await resolve(intent, target, capture, meta, context)
         try Task.checkCancellation()
         guard let gate = ActionGateRequest(intent, label: action.label, point: action.point, frame: meta),

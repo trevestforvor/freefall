@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .providers import Frame, Message
 from .providers.openai_compatible import OpenAICompatibleProvider
 
 MODEL = "basalt-glimmer15-lowthink"
@@ -17,6 +19,15 @@ class OlaresProvider(OpenAICompatibleProvider):
     """Leave stock providers alone. Switchboard must not retry via cloud."""
 
     strict_sse = True
+    reply_schema: dict | None = None
+
+    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+        payload = super().payload(messages, images, max_tokens)
+        if self.reply_schema is not None:
+            # Glimmer can otherwise preface a valid action with narration.
+            # Keep Guide and Practice on their original text protocol.
+            payload.update(temperature=0, response_format={"type": "json_schema", "json_schema": self.reply_schema})
+        return payload
 
     def headers(self) -> dict[str, str]:
         return {**super().headers(), "x-smart-cloud": "off"}

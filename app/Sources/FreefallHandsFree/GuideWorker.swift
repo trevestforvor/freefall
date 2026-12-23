@@ -86,6 +86,11 @@ private struct GateDecision: Decodable, Sendable {
                        timeout: GuideReply(error: "timeout"))
     }
 
+    func plan(_ request: GoalRequest) async -> GoalReply {
+        await exchange(request, module: "freefall.handsfree_goal", failure: GoalReply(error: "worker"),
+                       timeout: GoalReply(error: "timeout"))
+    }
+
     // Screen the entire request before the first capture. A ready reply
     // cannot authorize any action. Each resolved target still needs its own gate.
     func preflight(_ intents: [ScopedIntent]) async -> Bool {

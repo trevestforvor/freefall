@@ -4,7 +4,40 @@
 Guide** points and answers questions about an app you choose. It stays
 read-only. **Actions** can press a supported button, focus a field or insert
 text in one window. You can approve actions individually or enable hands-free
-steps for one session. All modes start with the microphone off.
+steps for one session. In **Glimmer Goals**, describe what you want and
+let Glimmer on Olares choose the next step as the window changes. All
+modes start with the microphone off.
+
+## Try Glimmer Goals
+
+1. Start with a disposable app window containing an empty Search field and
+   a Search button. The [sample app](#integration-and-verification) works
+   for this. Choose **Glimmer Goals** and select the app under **Shared app**.
+   Allow Screen Recording, Accessibility and microphone access when prompted.
+2. Click **Start Goals** and bring the chosen window forward within 30 seconds.
+   **This enables actions without per-step approval.** Only use a window
+   you are comfortable sharing with Olares. Anyone in earshot can give a
+   command while the microphone is on.
+3. Say **“Freefall, show me results for blue sky.”** Glimmer can choose the
+   Search field, enter “blue sky” and press Search. Check the displayed
+   result. The model can misinterpret the goal or the window.
+4. To change a pending goal before typing starts, say **“Actually, find
+   green hills.”** Restate the whole replacement goal. Silero interrupts
+   pending work as soon as it detects speech. Completed clicks and inserted
+   text stay in place. If typing has started, check the field and begin a
+   fresh request with “Freefall”.
+5. Say **“Stop”** to cancel remaining work and keep listening. Press **Esc**
+   to mute and end the session. Taking over with the mouse or keyboard can
+   interrupt work. Switching away from the selected window ends listening.
+
+Each goal has a 75-second limit and allows up to five actions plus one
+final observation. Glimmer selects one control ID at a time from the
+[supported native controls](#hands-free-steps) in the current window.
+The Mac rechecks the target and can veto each step. Glimmer cannot click
+arbitrary pixels, act in a web page or use controls such as Send or Delete.
+It can type once per goal. The text must come from the current request,
+and the Mac must verify that the focused field is empty. Use an app that
+exposes named controls through macOS Accessibility.
 
 ## Try Desktop Guide
 
@@ -65,9 +98,9 @@ Freefall refuses a spoken correction that would add more text to that
 partially completed request. It never undoes a click, clears a field or
 resumes the old sequence.
 
-The automatic mode accepts up to five steps in one request, with a 30-second
-execution limit. The Mac screens the full request, captures the selected
-window afresh for each step and checks the resolved native control with
+In **Hands-free steps**, each request has a five-step, 30-second limit.
+The Mac screens the full request, captures the selected window afresh
+for each step and checks the resolved native control with
 Freefall’s local safety gate. A failed check, changed window or manual
 takeover stops the sequence. Earlier steps may already have taken effect.
 There is no model-selected target, remote inference or automatic retry in
@@ -130,6 +163,12 @@ still react to typing or a button press, so avoid sensitive workflows.
   classifies 32 ms frames. Only completed utterances go to the Phonon service
   on this Mac. The address check runs **after** local transcription. Anyone
   within earshot can interrupt or say the address phrase.
+- Each Glimmer Goals observation sends the current goal, a fresh cropped
+  image of the selected window, eligible control names, locations and
+  focus or empty-field status, and the steps completed for this goal to
+  the configured Olares endpoint. Images can include newly entered text
+  and results. Audio stays on the Mac. To give the steps yourself and keep
+  planning on this Mac, choose **Actions** and enable **Hands-free steps**.
 - For each accepted Desktop Guide question, the Mac requests **one image**
   of the chosen process's front normal window on one display, using
   ScreenCaptureKit. It sends the cropped JPEG, question and Guide prompt
@@ -219,7 +258,7 @@ of the listening and interrupt behavior inspired by
 [LocalDive](https://github.com/EschatiaLabs/localdive/tree/v0.2.5).
 Phonon receives a completed WAV. There are no partial transcripts or voice replies.
 
-The desktop worker uses Freefall's Guide prompt, streaming provider, command
+The Desktop Guide worker uses Freefall's Guide prompt, streaming provider, command
 parser and safety gate. It accepts at most one pixel point and one short
 answer after the full stream passes validation. A local `ClientSession` in
 `.guide` mode runs the Guide executor, coordinate mapping, companion flight
@@ -230,7 +269,7 @@ Run the offline suites after installing the development dependencies.
 
 ```sh
 uv pip install --python .venv/bin/python -e '.[dev]'
-sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide'
+sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide|GlimmerGoal'
 .venv/bin/python -m pytest tests/test_handsfree*.py
 ```
 
@@ -243,13 +282,17 @@ uses macOS `say` and `afconvert` with local Silero and Phonon. It exercises
 the approval panel with test-process-only events, corrects text, cancels
 a click and interrupts typing. The fourth runs a hands-free search, checks
 that a second search leaves existing text alone, stops after focusing the
-field and replaces an unfinished search by voice. None uses the microphone.
+field and replaces an unfinished search by voice. The **goals** test uses
+the configured Olares service to plan against the disposable Search fixture
+only. These tests use generated inputs. They do not record the microphone
+or issue commands in your personal apps.
 
 ```sh
 sh scripts/test_handsfree_fixture.sh
 sh scripts/test_handsfree_fixture.sh actions
 sh scripts/test_handsfree_fixture.sh speech
 sh scripts/test_handsfree_fixture.sh sequences
+sh scripts/test_handsfree_fixture.sh goals
 ```
 
 For a manual trial, open `app/build/HandsFreeFixture.app` after running a

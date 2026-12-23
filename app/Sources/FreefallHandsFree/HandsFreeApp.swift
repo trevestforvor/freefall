@@ -4,13 +4,14 @@ import FreefallClient
 import SwiftUI
 
 enum HandsFreeMode: Hashable {
-    case practice, guide, actions
+    case practice, guide, actions, goals
 
     var startTitle: String {
         switch self {
         case .practice: return "Start listening"
         case .guide: return "Start Guide"
         case .actions: return "Start Actions"
+        case .goals: return "Start Goals"
         }
     }
 }
@@ -22,7 +23,7 @@ enum HandsFreeMode: Hashable {
     let actions: DesktopActions
     @Published var mode: HandsFreeMode = .practice
     var desktop: Bool { mode != .practice }
-    var isActing: Bool { mode == .actions }
+    var isActing: Bool { mode == .actions || mode == .goals }
     var entered: Bool { isActing ? actions.entered : guide.entered }
     @Published var selected: GuideTarget? {
         didSet { if selected != oldValue { automaticSteps = false } }
@@ -32,11 +33,14 @@ enum HandsFreeMode: Hashable {
         guard isActing, let selected else { return false }
         return HandsFreeActionBackend.supportsAutomaticTarget(selected)
     }
-    var startTitle: String { isActing && automaticSteps ? "Start Hands-free" : mode.startTitle }
+    var startTitle: String { mode == .actions && automaticSteps ? "Start Hands-free" : mode.startTitle }
     @Published private(set) var targets: [GuideTarget] = []
     @Published private(set) var screenAllowed = false
     @Published private(set) var accessibilityAllowed = false
-    var canGuide: Bool { selected != nil && screenAllowed && accessibilityAllowed }
+    var canGuide: Bool {
+        guard selected != nil, screenAllowed, accessibilityAllowed else { return false }
+        return mode == .goals || automaticSteps ? canAutomate : true
+    }
 
     private let mic: any MicrophoneStreaming
     private var watch = MicrophoneAudioWatch()
@@ -60,7 +64,7 @@ enum HandsFreeMode: Hashable {
         controller.onSpeechStart = { [weak self] in
             guard let self else { return }
             switch self.mode {
-            case .actions: self.actions.speechBegan()
+            case .actions, .goals: self.actions.speechBegan()
             case .guide: self.guide.speechBegan()
             case .practice: self.runner.speechBegan()
             }
@@ -99,7 +103,10 @@ enum HandsFreeMode: Hashable {
         guard desktop, !armed, !preparing else { return }
         screenAllowed = CGPreflightScreenCaptureAccess()
         accessibilityAllowed = AXIsProcessTrusted()
-        targets = HandsFreeGuideCapture.availableTargets().filter { !isActing || HandsFreeActionBackend.supports($0) }
+        targets = HandsFreeGuideCapture.availableTargets().filter { target in
+            if mode == .goals { return HandsFreeActionBackend.supportsAutomaticTarget(target) }
+            return !isActing || HandsFreeActionBackend.supports(target)
+        }
         if let selected, !targets.contains(selected) { self.selected = nil }
     }
 
@@ -124,6 +131,7 @@ enum HandsFreeMode: Hashable {
         case .practice: disarm("Click a color to try Glimmer, or start listening.")
         case .guide: disarm("Choose an app to use Desktop Guide.")
         case .actions: disarm("Choose a visible app and how you want to approve actions.")
+        case .goals: disarm("Choose an app whose window you’re comfortable sharing with Olares.")
         }
         selected = nil
         refreshTargets()
@@ -133,11 +141,15 @@ enum HandsFreeMode: Hashable {
         guard !armed && !preparing else { disarm(); return }
         if desktop {
             refreshTargets()
-            guard canGuide, !automaticSteps || canAutomate else {
+            guard canGuide else {
                 runner.stop("Choose a running app and allow both permissions.")
                 return
             }
         }
+        // Hold the selected scope through asynchronous permission prompts.
+        let requestedMode = mode
+        let requestedTarget = selected
+        let requestedAutomatic = automaticSteps
         let token = UUID()
         generation = token
         preparing = true
@@ -149,6 +161,11 @@ enum HandsFreeMode: Hashable {
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
                 guard token == generation else { return }
                 guard granted else { disarm("Allow microphone access for HandsFree in System Settings."); return }
+                guard mode == requestedMode, selected == requestedTarget,
+                      automaticSteps == requestedAutomatic, !desktop || canGuide else {
+                    disarm("The selected mode or app changed. Start again.")
+                    return
+                }
                 // Bounded stream: never build an unbounded queue on the audio thread.
                 let (stream, output) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(25))
                 audioStream = output
@@ -161,7 +178,13 @@ enum HandsFreeMode: Hashable {
                 lastAddressed = Date()
                 watch.start(now: ProcessInfo.processInfo.systemUptime)
                 if desktop, let selected {
-                    if isActing { actions.begin(selected, automatic: automaticSteps) } else { guide.begin(selected) }
+                    if mode == .goals {
+                        actions.begin(selected, automatic: true, goals: true)
+                    } else if mode == .actions {
+                        actions.begin(selected, automatic: automaticSteps)
+                    } else {
+                        guide.begin(selected)
+                    }
                     checkTarget()
                     guard token == generation else { return }
                 } else {
@@ -247,6 +270,7 @@ struct LabWindow: View {
                 Text("Practice").tag(HandsFreeMode.practice)
                 Text("Desktop Guide").tag(HandsFreeMode.guide)
                 Text("Actions").tag(HandsFreeMode.actions)
+                Text("Glimmer Goals").tag(HandsFreeMode.goals)
             }.labelsHidden().pickerStyle(.segmented).disabled(micActive)
                 .onChange(of: session.mode) { _, _ in session.modeChanged() }
             if session.desktop {
@@ -268,7 +292,12 @@ struct LabWindow: View {
                 if session.armed { Text("MIC ON").font(.caption.bold()).foregroundStyle(.red) }
             }.frame(minHeight: 32)
             Divider()
-            if session.isActing && session.automaticSteps {
+            if session.mode == .goals {
+                Text("Try “Freefall, show me results for blue sky.” Before typing starts, say “Actually, find green hills.”")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Say “Stop” to cancel the remaining steps. The mic stays on. Press Esc to mute. Completed clicks and inserted text stay in place.")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+            } else if session.isActing && session.automaticSteps {
                 Text("Try “Freefall, search for blue sky.” Say “Actually, search for green hills” before typing starts.")
                     .fixedSize(horizontal: false, vertical: true)
                 Text("Say “Stop” to cancel the remaining steps. Esc turns off the mic. Completed clicks and inserted text stay in place.")

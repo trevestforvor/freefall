@@ -114,6 +114,69 @@ import Testing
         #expect(Policy.automaticApp("com.apple.TextEdit"))
     }
 
+    @Test func goalCatalogOnlyNamesUniqueSupportedControls() {
+        let items = [field, button]
+        #expect(Policy.goalLabel(at: 0, in: items, metadata: "search-field") == "search field")
+        #expect(Policy.goalLabel(at: 1, in: items, metadata: "search-button") == "search button")
+        #expect(Policy.goalLabel(at: 0, in: [field, field], metadata: "search-field") == nil)
+        #expect(Policy.goalLabel(at: 0, in: [button, button], metadata: "search-button") == nil)
+        #expect(Policy.goalLabel(at: 0, in: items, metadata: "password") == nil)
+        #expect(Policy.goalLabel(at: 1, in: items, metadata: "confirm-send") == nil)
+        for label in ["", "Send", "More", "Private notes about work", "Download"] {
+            let control = Policy.Control(name: label, button: true, bounds: button.bounds)
+            #expect(Policy.goalLabel(at: 0, in: [control], metadata: label) == nil)
+        }
+    }
+
+    @Test func goalControlEncodingAndRoleAreRestricted() throws {
+        func choice(_ name: String, focused: Bool = true, empty: Bool = true) -> GoalControl {
+            GoalControl(id: 1, label: name, x: 34, y: 92, focused: focused, empty: empty)
+        }
+        let target = choice("search field")
+        let encoded = try JSONEncoder().encode(target)
+        let payload = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(Set(payload.keys) == ["id", "label", "x", "y", "focused", "empty"])
+        #expect(payload["label"] as? String == "search field")
+        #expect(target.permits(.click("Search field")))
+        #expect(!target.permits(.click("Search button")))
+        #expect(!target.permits(.click("Search")))
+        #expect(target.permits(.type("blue sky")))
+        #expect(!target.permits(.type("my password")))
+        #expect(!choice("search field", focused: false).permits(.type("blue sky")))
+        #expect(!choice("search field", empty: false).permits(.type("blue sky")))
+        #expect(!choice("search button").permits(.type("blue sky")))
+        #expect(!choice("send button").permits(.click("send button")))
+    }
+
+    @Test func syntheticGoalChoiceCannotAuthorizeAnAction() async throws {
+        let target = GuideTarget(identity: ProcessIdentity(pid: 73, startSec: 100, startUsec: 2),
+                                 name: "Fixture", bundleID: "example.fixture")
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 800, heightPt: 600, scale: 2)
+        let window = GuideWindow(number: 12, bounds: CGRect(x: 70, y: 40, width: 330, height: 220), display: display)
+        let ctx = try #require(CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 128,
+                                        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        ctx.setFillColor(gray: 0.8, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 128))
+        let image = try #require(ctx.makeImage())
+        let frame = CapturedFrame(jpeg: try #require(ScreenCapturer.jpeg(image, quality: 0.8)), seq: 1, ts: 1,
+                                  width: 128, height: 128, display: try #require(window.area), changedRect: nil,
+                                  cropped: true, windows: 1, captured: 0.8)
+        let capture = HandsFreeGuideCapture(window: { _ in window }, read: { _, _ in frame })
+        let active = try await capture.capture(target)
+        let backend = HandsFreeActionBackend()
+        let fake = GoalControl(id: 1, label: "search field", x: 64, y: 64, focused: true, empty: true)
+        for intent in [ScopedIntent.click("search field"), .type("blue sky")] {
+            await #expect(throws: ScopedActionError.self) {
+                _ = try await backend.prepare(intent, target: target, capture: capture, frame: active,
+                                              hint: nil, automatic: true, goalControl: fake)
+            }
+        }
+        capture.cancel()
+        await #expect(throws: ScopedActionError.self) {
+            _ = try await backend.goalControls(target: target, capture: capture, frame: active)
+        }
+    }
+
     @Test func staleOrWrongProcessCannotReachAccessibility() async throws {
         let target = GuideTarget(identity: ProcessIdentity(pid: 73, startSec: 100, startUsec: 2),
                                  name: "Fixture", bundleID: "example.fixture")

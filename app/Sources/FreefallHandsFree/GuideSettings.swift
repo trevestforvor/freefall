@@ -45,7 +45,14 @@ struct GuideSettings: View {
             }
             Divider()
             HStack(alignment: .top, spacing: 10) {
-                if session.isActing {
+                if session.mode == .goals {
+                    Image(systemName: "scope").foregroundStyle(.orange).frame(height: 20)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Up to five supported actions per goal without approval").font(.headline)
+                        Text("Glimmer works in one window. Each step sends your goal, a cropped window image, supported control names and locations, and completed steps to Olares. Audio stays on this Mac. Anyone in earshot can give commands.")
+                            .font(.callout).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if session.isActing {
                     Image(systemName: session.automaticSteps ? "list.number" : "hand.raised")
                         .foregroundStyle(.orange).frame(height: 22)
                     VStack(alignment: .leading, spacing: 6) {
