@@ -25,7 +25,7 @@ public struct PreparedAction {
 }
 
 enum ScopedActionError: LocalizedError {
-    case changed, blocked, unknown, selection, interrupted, uncertain
+    case changed, blocked, unknown, selection, interrupted, uncertain, notEmpty
     var errorDescription: String? {
         switch self {
         case .changed: return "The window, control or focus changed. Ask again."
@@ -33,14 +33,20 @@ enum ScopedActionError: LocalizedError {
         case .unknown: return "I couldn’t identify one supported control. Try its exact label and role."
         case .selection: return "Place the caret in a plain editable field with no text selected."
         case .interrupted: return "Stopped because you took control or the approval ended."
+        case .notEmpty: return "Place the cursor in an empty field before starting these steps."
         case .uncertain: return "The app didn’t confirm the action. Check it before trying again."
         }
     }
 }
 
 @MainActor public final class HandsFreeActionBackend {
+    /// Accessibility can acknowledge focus before ScreenCaptureKit publishes
+    /// the new window state. Wait before the next capture, never retry input.
+    public static let settleTime: Duration = .milliseconds(220)
+
     public var progress: ((Int) -> Void)?
     private var ticket: UUID?
+    private var lastCompleted: UUID?
     private var running = false
 
     public init() {}
@@ -49,18 +55,42 @@ enum ScopedActionError: LocalizedError {
         target.allowed && ScopedActionPolicy.allowed(bundleID: target.bundleID)
     }
 
+    public static func supportsAutomaticTarget(_ target: GuideTarget) -> Bool {
+        supports(target) && ScopedActionPolicy.automaticApp(target.bundleID)
+    }
+
+    public static func supportsAutomatic(_ intent: ScopedIntent) -> Bool {
+        ScopedActionPolicy.automatic(intent)
+    }
+
     public func prepare(_ intent: ScopedIntent, target: GuideTarget, capture: HandsFreeGuideCapture,
-                        frame: CapturedFrame, hint: CGPoint?) async throws -> PreparedAction {
+                        frame: CapturedFrame, hint: CGPoint?, automatic: Bool = false,
+                        after: PreparedAction? = nil, requireEmpty: Bool = false) async throws -> PreparedAction {
         guard !running else { throw ScopedActionError.interrupted }
         ticket = nil
+        let completed = lastCompleted
+        lastCompleted = nil
         try Task.checkCancellation()
         guard Self.supports(target),
               ScopedActionPolicy.valid(intent) else { throw ScopedActionError.blocked }
         guard let window = capture.actionWindow(target, frame: frame) else { throw ScopedActionError.changed }
+        if automatic {
+            guard hint == nil, Self.supportsAutomatic(intent),
+                  ScopedActionPolicy.automaticApp(target.bundleID) else { throw ScopedActionError.blocked }
+            if let after {
+                guard after.ticket == completed, after.capture === capture,
+                      after.session.target == target, after.session.window == window else {
+                    throw ScopedActionError.changed
+                }
+            }
+        } else if after != nil || requireEmpty {
+            throw ScopedActionError.blocked
+        }
         let id = UUID()
         ticket = id
-        let session = ScopedAXSession(target: target, window: window, intent: intent)
-        let proposal = try await session.prepare(hint: hint)
+        let session = ScopedAXSession(target: target, window: window, intent: intent,
+                                      automatic: automatic, requireEmpty: requireEmpty)
+        let proposal = try await session.prepare(hint: hint, after: after?.session)
         try Task.checkCancellation()
         guard ticket == id, capture.isCurrent(target, frame: frame) else { throw ScopedActionError.changed }
         var metadata = frame
@@ -89,6 +119,7 @@ enum ScopedActionError: LocalizedError {
             count += piece?.count ?? 1
             progress?(count)
         }
+        if plan.session.automatic { lastCompleted = plan.ticket }
         return count
     }
 }
@@ -116,6 +147,61 @@ enum ScopedActionPolicy {
           "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.warp-stable",
           "com.apple.scripteditor2", "com.apple.automator", "com.apple.shortcuts",
           "com.apple.diskutility", "com.apple.activitymonitor"].contains(bundleID.lowercased())
+    }
+
+    // Automatic actions are a strict subset of reviewed actions. Require an
+    // exact spoken role for fields and never infer a target from model pixels.
+    static let automaticButtons: Set<String> = [
+        "search", "find", "next", "previous", "back", "show sidebar", "hide sidebar",
+        "show details", "hide details", "expand", "collapse", "zoom in", "zoom out",
+        "list view", "grid view", "icon view", "column view", "gallery view"
+    ]
+    static let automaticFields: Set<String> = [
+        "search field", "find field", "filter field", "title field", "notes field",
+        "description field", "text field", "body field"
+    ]
+
+    static func automaticApp(_ bundleID: String) -> Bool {
+        let key = bundleID.lowercased()
+        return allowed(bundleID: key) &&
+            !["terminal", "iterm", "ghostty", "alacritty", "tmux", "wezterm", "hyperterm", "kitty",
+              "dev.warp.", "console", "remote-desktop", "remotedesktop", "teamviewer",
+              "anydesk", "screensharing", "vncviewer"].contains(where: key.contains)
+    }
+
+    static func automatic(_ intent: ScopedIntent) -> Bool {
+        guard valid(intent) else { return false }
+        switch intent {
+        case .click(let name):
+            let q = normalized(name)
+            if automaticFields.contains(q) { return true }
+            let button = q.hasSuffix(" button") ? String(q.dropLast(7)) : q
+            return automaticButtons.contains(button)
+        case .type(let text):
+            return text.count <= 120 && !sensitive(text) && text.filter(\.isNumber).count < 4 &&
+                !text.unicodeScalars.contains { $0.properties.isDefaultIgnorableCodePoint }
+        }
+    }
+
+    static func automaticControl(_ control: Control, metadata: String, for intent: ScopedIntent) -> Bool {
+        guard automatic(intent), !sensitive(metadata) else { return false }
+        let compact = metadata.lowercased().filter(\.isLetter)
+        guard !["checkout", "billing", "payment", "routingnumber", "securitycode", "authentication",
+                "unlock", "recipient", "passphrase", "apiaccess", "password", "cardholder",
+                "addressbar", "omnibox", "commandpalette", "commandprompt", "shell", "runcommand",
+                "executecode", "scripteditor", "install", "purchase", "permission", "approval",
+                "delete", "discard", "authorize", "subscribe", "upload", "archive", "forwardmessage"]
+                .contains(where: compact.contains) else { return false }
+        switch intent {
+        case .type: return !control.button
+        case .click(let query):
+            let q = normalized(query)
+            if control.button {
+                let name = normalized(control.name)
+                return automaticButtons.contains(name) && (q == name || q == name + " button")
+            }
+            return !control.name.isEmpty && automaticFields.contains(q) && normalized(control.label) == q
+        }
     }
 
     static func valid(_ intent: ScopedIntent) -> Bool {
@@ -215,7 +301,9 @@ private actor ScopedAXSession {
     typealias Control = ScopedActionPolicy.Control
     nonisolated let target: GuideTarget
     nonisolated let intent: ScopedIntent
-    let window: GuideWindow
+    nonisolated let window: GuideWindow
+    nonisolated let automatic: Bool
+    private let requireEmpty: Bool
 
     private struct State {
         let app, window: AXNode
@@ -231,10 +319,57 @@ private actor ScopedAXSession {
     private var selected: Bound?
     private var caret: Int?
 
-    init(target: GuideTarget, window: GuideWindow, intent: ScopedIntent) {
+    init(target: GuideTarget, window: GuideWindow, intent: ScopedIntent, automatic: Bool, requireEmpty: Bool) {
         self.target = target
         self.window = window
         self.intent = intent
+        self.automatic = automatic
+        self.requireEmpty = requireEmpty
+    }
+
+    // Retain an immutable AX identity only for CFEqual. All live AX calls use
+    // the receiving session's freshly read element, never this earlier handle.
+    private struct FieldIdentity: @unchecked Sendable {
+        private let element: AXUIElement
+        let snapshot: ElementSnapshot
+        let caret: Int?
+        let counted: Bool
+
+        init(_ field: Bound, caret: Int?, counted: Bool) {
+            element = field.node.element
+            snapshot = field.info
+            self.caret = caret
+            self.counted = counted
+        }
+
+        func matches(_ field: Bound) -> Bool {
+            CFEqual(element, field.node.element) && snapshot == field.info
+        }
+    }
+    private var priorField: FieldIdentity?
+
+    private func completedField() -> FieldIdentity? {
+        guard let selected, !selected.control.button else { return nil }
+        return FieldIdentity(selected, caret: caret, counted: requireEmpty)
+    }
+
+    private func verifyPriorField(_ state: State) throws {
+        guard let priorField else { return }
+        guard let focus = state.focus, let field = try inspect(focus, in: state), priorField.matches(field) else {
+            throw ScopedActionError.changed
+        }
+        if let end = priorField.caret {
+            guard try insertionPoint(field, state) == end else { throw ScopedActionError.selection }
+            if priorField.counted { try verifyLength(field, end) }
+        }
+    }
+
+    private func verifyLength(_ field: Bound, _ expected: Int) throws {
+        // No AXValue, range text or clipboard reads, including on failure.
+        guard let length = try attribute(field.node, kAXNumberOfCharactersAttribute) as? NSNumber,
+              CFGetTypeID(length) == CFNumberGetTypeID(), length.intValue == expected else {
+            throw expected == 0 ? ScopedActionError.notEmpty : ScopedActionError.changed
+        }
     }
 
     private func timed(_ node: AXNode) throws -> AXNode {
@@ -309,6 +444,9 @@ private actor ScopedAXSession {
     }
 
     private func validateContext(_ bound: Bound, _ state: State) throws {
+        if automatic && !ScopedActionPolicy.automaticControl(bound.control, metadata: bound.info.name, for: intent) {
+            throw ScopedActionError.blocked
+        }
         // A covered control or an element under a sheet, web page, menu or
         // transient dialog is not the visible native control that was approved.
         guard let hit = state.app.element(at: bound.control.point) else { throw ScopedActionError.changed }
@@ -377,8 +515,15 @@ private actor ScopedAXSession {
         return selection.location
     }
 
-    func prepare(hint: CGPoint?) throws -> Control {
+    func prepare(hint: CGPoint?, after: ScopedAXSession?) async throws -> Control {
+        if let after {
+            priorField = await after.completedField()
+            // A button that happens to move focus is not a field selection.
+            if case .type = intent, priorField == nil { throw ScopedActionError.selection }
+        }
+        try Task.checkCancellation()
         let state = try current()
+        try verifyPriorField(state)
         let bound: Bound
         switch intent {
         case .type:
@@ -387,6 +532,10 @@ private actor ScopedAXSession {
             }
             bound = chosen
             caret = try insertionPoint(bound, state)
+            if requireEmpty {
+                guard caret == 0 else { throw ScopedActionError.notEmpty }
+                try verifyLength(bound, 0)
+            }
         case .click(let name):
             var stack = [state.window], candidates = [Bound]()
             let deadline = ContinuousClock.now + .seconds(2)
@@ -426,11 +575,16 @@ private actor ScopedAXSession {
         guard let old = selected, let bound = try inspect(old.node, in: state),
               ElementCheck.changed(old.info, bound.info) == nil, old.subrole == bound.subrole,
               old.control == bound.control else { throw ScopedActionError.changed }
+        if piece == nil { try verifyPriorField(state) }
         try validateContext(bound, state)
         guard ProcessIdentity.of(target.id) == target.identity, uncovered(bound.control.point) else {
             throw ScopedActionError.changed
         }
-        if piece != nil, try insertionPoint(bound, state) != caret { throw ScopedActionError.selection }
+        if piece != nil {
+            let start = try insertionPoint(bound, state)
+            guard start == caret else { throw ScopedActionError.selection }
+            if requireEmpty { try verifyLength(bound, start) }
+        }
         guard await check(), input == InputStamp(), !IsSecureEventInputEnabled() else {
             throw ScopedActionError.interrupted
         }
@@ -443,6 +597,7 @@ private actor ScopedAXSession {
                   (try? insertionPoint(bound, state)) == caret + piece.utf16.count else {
                 throw ScopedActionError.uncertain
             }
+            if requireEmpty { try verifyLength(bound, caret + piece.utf16.count) }
             self.caret = caret + piece.utf16.count
         } else if piece == nil {
             let success = bound.control.button ? node.perform(kAXPressAction) :

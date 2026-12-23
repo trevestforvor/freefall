@@ -168,3 +168,37 @@ def test_recheck_every_request_and_fail_closed(monkeypatch, outcome):
 
     monkeypatch.setattr(worker.SafetyGate, "assess", veto)
     assert check() == {"ok": False, "error": "unsafe"}
+
+
+def preflight(steps):
+    return asyncio.run(worker.run(json.dumps({"steps": steps}).encode()))
+
+
+def test_sequence_preflight_cannot_grant_execution():
+    steps = [
+        {"kind": "click", "text": "search field"},
+        {"kind": "type", "text": "blue sky"},
+        {"kind": "click", "text": "search button"},
+    ]
+    assert preflight(steps) == {"ready": True}
+    for value in ("password", "send", "enable access", "delete", "credit card"):
+        assert preflight(steps + [{"kind": "type", "text": value}]) == {"ready": False}
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [],
+        None,
+        "click",
+        [None],
+        [{"kind": "click", "text": "next"}] * 6,
+        [{"kind": "type", "text": "a" * 121}],
+        [{"kind": "type", "text": "blue\nsky"}],
+        [{"kind": "click", "text": "search", "approved": True}],
+        [{"kind": "type", "text": 1}],
+        [{"kind": "press", "text": "return"}],
+    ],
+)
+def test_invalid_sequences_fail_closed(steps):
+    assert preflight(steps) == {"ok": False, "error": "invalid"}

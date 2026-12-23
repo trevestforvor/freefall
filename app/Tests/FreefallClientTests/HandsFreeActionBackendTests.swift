@@ -68,6 +68,52 @@ import Testing
         #expect(Policy.parts(.click("Search")) == [nil])
     }
 
+    @Test func automaticRequestsAreAnExplicitSubsetOfReview() {
+        #expect(Policy.automaticButtons.isSubset(of: Policy.buttons))
+        for name in Policy.automaticButtons {
+            #expect(HandsFreeActionBackend.supportsAutomatic(.click(name)))
+            #expect(HandsFreeActionBackend.supportsAutomatic(.click(name + " button")))
+        }
+        for name in Policy.automaticFields {
+            #expect(HandsFreeActionBackend.supportsAutomatic(.click(name)))
+        }
+        for name in ["send", "buy", "allow", "delete", "save", "compose", "edit", "new tab", "forward",
+                     "first field", "blue", "red button", "on the left", "search field button", "next twice"] {
+            #expect(!HandsFreeActionBackend.supportsAutomatic(.click(name)))
+        }
+        for text in ["blue sky", "Lunch and coffee at noon", "Café", String(repeating: "x", count: 120)] {
+            #expect(HandsFreeActionBackend.supportsAutomatic(.type(text)))
+        }
+        for text in ["\n", "Hello\rWorld", "one\u{200B}two", "sudo", "password", "12 34",
+                     "verification code", String(repeating: "x", count: 121)] {
+            #expect(!HandsFreeActionBackend.supportsAutomatic(.type(text)))
+        }
+    }
+
+    @Test func automaticChecksBothRequestedRoleAndActualControlMetadata() {
+        #expect(Policy.automaticControl(field, metadata: "search-field", for: .click("Search field")))
+        #expect(Policy.automaticControl(button, metadata: "search-button", for: .click("Search")))
+        #expect(Policy.automaticControl(button, metadata: "search-button", for: .click("Search button")))
+        #expect(Policy.automaticControl(field, metadata: "search-field", for: .type("blue sky")))
+        #expect(!Policy.automaticControl(button, metadata: "Search", for: .type("blue sky")))
+        #expect(!Policy.automaticControl(field, metadata: "Search", for: .click("Search")))
+        #expect(!Policy.automaticControl(button, metadata: "Search", for: .click("Search field")))
+        #expect(!Policy.automaticControl(button, metadata: "Search", for: .click("Next")))
+        let unnamed = Policy.Control(name: "", button: false, bounds: field.bounds)
+        #expect(!Policy.automaticControl(unnamed, metadata: "", for: .click("Text field")))
+        #expect(Policy.automaticControl(unnamed, metadata: "", for: .type("blue sky")))
+        for metadata in ["search\u{1F}confirm-send", "billingAddress", "password", "recipient",
+                         "commandPalette", "permission", "run-command", "account number", "terminal"] {
+            #expect(!Policy.automaticControl(field, metadata: metadata, for: .type("blue sky")))
+            #expect(!Policy.automaticControl(button, metadata: metadata, for: .click("Search")))
+        }
+        for app in ["com.apple.Terminal", "io.alacritty", "com.apple.ScreenSharing", "org.wezfurlong.wezterm"] {
+            #expect(!Policy.automaticApp(app))
+        }
+        #expect(Policy.automaticApp("ai.freefall.fixture"))
+        #expect(Policy.automaticApp("com.apple.TextEdit"))
+    }
+
     @Test func staleOrWrongProcessCannotReachAccessibility() async throws {
         let target = GuideTarget(identity: ProcessIdentity(pid: 73, startSec: 100, startUsec: 2),
                                  name: "Fixture", bundleID: "example.fixture")

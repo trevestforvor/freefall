@@ -1,5 +1,5 @@
 > **HandsFree development branch for macOS**
-> [Build and try Freefall HandsFree](docs/handsfree-build.md) with local Silero and Phonon plus Muse Glimmer 1.5 on Olares. The separate app offers Practice, read-only Desktop Guide and opt-in [Actions](docs/handsfree-build.md#try-actions) in one selected window. Each click or text insertion needs your physical approval. The download and installation links below are for upstream Freefall.
+> [Build and try Freefall HandsFree](docs/handsfree-build.md) with local Silero and Phonon plus Muse Glimmer 1.5 on Olares. The separate app offers Practice, read-only Desktop Guide and opt-in [Actions](docs/handsfree-build.md#try-actions) in one selected window. Review each action or enable [Hands-free steps](docs/handsfree-build.md#hands-free-steps) for up to five local steps per voice request. The download and installation links below are for upstream Freefall.
 
 <h1 align="center">
   <picture>

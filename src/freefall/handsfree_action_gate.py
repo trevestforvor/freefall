@@ -1,7 +1,7 @@
-"""Local veto for one Mac-resolved action. No capture, network or executor.
+"""Local veto for a spoken sequence or one Mac-resolved action. No capture, network or executor.
 
-An allow result permits Swift to ask the person for approval. Swift still owns
-the app, control identity, secure-focus and stale-target checks at dispatch.
+A sequence preflight screens literals only. Each resolved control must then
+pass SafetyGate. The Mac owns session consent, identity and focus checks.
 """
 
 from __future__ import annotations
@@ -49,6 +49,18 @@ def _decode(raw: bytes) -> dict:
     if not 0 < len(raw) <= MAX_INPUT:
         raise ValueError("request size")
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    if isinstance(data, dict) and data.keys() == {"steps"}:
+        steps = data["steps"]
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 5:
+            raise ValueError("sequence size")
+        for step in steps:
+            if not isinstance(step, dict) or step.keys() != {"kind", "text"} or step["kind"] not in ("click", "type"):
+                raise ValueError("invalid step")
+            text = step["text"]
+            limit = 80 if step["kind"] == "click" else 120
+            if not isinstance(text, str) or not text.strip() or not text.isprintable() or len(text) > limit:
+                raise ValueError("invalid step text")
+        return data
     if not isinstance(data, dict) or data.keys() != _FIELDS or data["kind"] not in ("click", "type"):
         raise ValueError("request schema")
     for point, size in (("x", "width"), ("y", "height")):
@@ -83,6 +95,10 @@ async def run(raw: bytes) -> dict:
     except (ValueError, RecursionError):
         return {"ok": False, "error": "invalid"}
     try:
+        if "steps" in req:
+            # No coordinates or fabricated AX targets at preflight. Never
+            # return an action verdict for this separate request schema.
+            return {"ready": all(_veto(step["text"]) is None for step in req["steps"])}
         text, label = req["text"], req["label"]
         # The local risk heuristic uses the target in preference to the task.
         # Check both separately so a benign AX name cannot mask a risky request.

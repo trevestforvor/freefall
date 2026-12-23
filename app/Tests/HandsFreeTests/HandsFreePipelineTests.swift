@@ -161,9 +161,9 @@ final class NoCapture: MicrophoneStreaming {
         let capture = surface.source()
         let frame = try await capture.capture(surface.target)
         var services = ActionServices.local(checkout: root)
-        services.resolve = { intent, _, _, meta, hint in
+        services.resolve = { intent, _, _, meta, context in
             try #require(intent == .click("blue button") && meta.jpeg.isEmpty)
-            let point = try #require(hint)
+            let point = try #require(context.hint)
             let pixel = try #require(meta.mapping.toShot(point.x, point.y))
             try #require((90...410).contains(pixel.x) && (210...390).contains(pixel.y))
             return ResolvedAction(point: point, label: "Search button") { _, _ in

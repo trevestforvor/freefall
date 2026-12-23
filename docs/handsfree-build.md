@@ -3,7 +3,8 @@
 **Practice** uses a generated picture with two colored buttons. **Desktop
 Guide** points and answers questions about an app you choose. It stays
 read-only. **Actions** can press a supported button, focus a field or insert
-text in one window with your approval. All modes start with the microphone off.
+text in one window. You can approve actions individually or enable hands-free
+steps for one session. All modes start with the microphone off.
 
 ## Try Desktop Guide
 
@@ -36,8 +37,62 @@ The model can misread or misplace controls, especially after scrolling.
 
 ## Try Actions
 
+### Hands-free steps
+
+1. In **Actions**, select a visible app, then enable **Hands-free steps**
+   and click **Start Hands-free**. Bring one normal window of that app to
+   the front within 30 seconds. The overlay will show **Auto steps · Mic on**.
+   This starts one session without per-step approval. Anyone within earshot
+   can issue commands. Start with a disposable window and no sensitive data.
+2. Say **“Freefall, search for blue sky.”** Use an empty native Search field
+   and a Search button in the same window. This shortcut means “click the
+   Search field, then type blue sky, then click Search.” You can also say
+   **“Freefall, click Show Sidebar, then click List View.”** Both controls
+   must be available when needed. Speak the steps as one utterance.
+3. The overlay indicates the current step before each change. **Speak to
+   interrupt.** Silero cancels the remaining work at speech onset, even for
+   speech that turns out to be unrelated. Say **“Actually, search for green
+   hills”** before typing starts to replace the pending plan. Give the whole
+   replacement request. Freefall drops all old follow-up steps.
+4. **“Stop”** keeps the mic on. Use **Escape**, the overlay stop control,
+   or switch away from the chosen window to end listening. Switching apps,
+   ending the session or changing modes resets the switch. Selecting a
+   different target also resets it.
+
+Use a fresh **“Freefall”** after a request finishes or stops. If typing has
+begun, check the field first. An interrupted insertion stays in place.
+Freefall refuses a spoken correction that would add more text to that
+partially completed request. It never undoes a click, clears a field or
+resumes the old sequence.
+
+The automatic mode accepts up to five steps in one request, with a 30-second
+execution limit. The Mac screens the full request, captures the selected
+window afresh for each step and checks the resolved native control with
+Freefall’s local safety gate. A failed check, changed window or manual
+takeover stops the sequence. Earlier steps may already have taken effect.
+There is no model-selected target, remote inference or automatic retry in
+this mode. The selected app itself can still react to input or use the network.
+
+- Supported button names include Search, Find, Next, Previous, Back, Show
+  Sidebar, Hide Sidebar, Show Details, Hide Details, Expand, Collapse, Zoom In,
+  Zoom Out and the List, Grid, Icon, Column and Gallery View buttons.
+- Name a field explicitly, such as Search field, Find field, Filter field,
+  Title field, Notes field, Description field, Text field or Body field.
+  The app must expose a unique matching native control. Web content, secure
+  fields, dialogs, terminal commands and consequential controls such as
+  Send, Delete or Buy are unsupported.
+- Type up to 120 characters on one line. In a sequence the field must be
+  verifiably empty and, after another step, must be the exact field just
+  focused. A standalone “Freefall, type blue sky” can insert at the current
+  caret in an ordinary editable field with no selection. Never dictate secrets.
+  Use reviewed Actions for visual targets or to check exact wording first.
+
+### Reviewed actions
+
+
 1. Start with a disposable document. Choose **Actions**, grant the same
-   permissions as Guide, select **Shared app** and click **Start Actions**.
+   permissions as Guide, select **Shared app**, leave **Hands-free steps** off
+   and click **Start Actions**.
    Bring the intended window forward within 30 seconds and keep it in front.
    Look for **Actions · Mic on**. If the input monitor fails, check
    **Accessibility** and **Input Monitoring** in Privacy & Security.
@@ -47,7 +102,7 @@ The model can misread or misplace controls, especially after scrolling.
    A short pause after “type” helps Phonon distinguish it from “tight.”
 3. Check the highlighted control, app, label and exact text. Use the mouse or
    trackpad to press **Click once** or **Insert once** within 15 seconds.
-   Every action requires a fresh physical click. Voice and keyboard shortcuts
+   Each reviewed action requires a fresh physical click. Voice and keyboard shortcuts
    cannot approve. Choose **Cancel** or let the card expire if anything looks
    wrong. Keep the pointer still after approving.
 4. To revise a request within 30 seconds, say “Actually, click Next” or
@@ -60,10 +115,10 @@ The model can misread or misplace controls, especially after scrolling.
 runs in small chunks. A correction inserts at the current cursor. Check the
 window before retrying an interrupted or uncertain action.
 
-Actions uses macOS Accessibility and requires one unambiguous native control.
+Reviewed actions use macOS Accessibility and require one unambiguous native control.
 Only selected button names such as Search, Next and Format are supported.
 Web pages, dialogs, secure fields, chained commands and sensitive actions
-such as Send or Delete are outside this pilot. Dictation accepts one line
+such as Send or Delete are outside this mode. Dictation accepts one line
 of up to 160 characters. It usually drops a final period. Check punctuation
 in the preview. It never presses Return or uses the clipboard. An app can
 still react to typing or a button press, so avoid sensitive workflows.
@@ -81,7 +136,7 @@ still react to typing or a button press, so avoid sensitive workflows.
   to the configured Olares endpoint. A correction includes the previous
   question. The previous image is never included. No audio, raw Accessibility
   tree, app list or continuous screen stream goes to the model.
-- Actions also captures the selected window for each proposal. Named controls
+- Reviewed Actions also captures the selected window for each proposal. Named controls
   and dictated text are checked locally. A visual request like “Freefall,
   click the blue button” sends one window image and a short description to
   Olares for a location hint. The image can include previously typed text.
@@ -175,7 +230,7 @@ Run the offline suites after installing the development dependencies.
 
 ```sh
 uv pip install --python .venv/bin/python -e '.[dev]'
-sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|DesktopGuide'
+sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide'
 .venv/bin/python -m pytest tests/test_handsfree*.py
 ```
 
@@ -186,13 +241,21 @@ The second authorizes fixed test actions in the fixture only, including
 focusing Search, typing, clicking and interrupting an insertion. The third
 uses macOS `say` and `afconvert` with local Silero and Phonon. It exercises
 the approval panel with test-process-only events, corrects text, cancels
-a click and interrupts typing. None uses the microphone.
+a click and interrupts typing. The fourth runs a hands-free search, checks
+that a second search leaves existing text alone, stops after focusing the
+field and replaces an unfinished search by voice. None uses the microphone.
 
 ```sh
 sh scripts/test_handsfree_fixture.sh
 sh scripts/test_handsfree_fixture.sh actions
 sh scripts/test_handsfree_fixture.sh speech
+sh scripts/test_handsfree_fixture.sh sequences
 ```
+
+For a manual trial, open `app/build/HandsFreeFixture.app` after running a
+fixture command. Choose the fixture under **Shared app** and bring its
+window forward after starting. Try the search example above. It displays
+local sample results. Close and reopen it for another empty field.
 
 The following optional tests call the configured services on generated data.
 The first measures model time for Practice. The second exercises Practice

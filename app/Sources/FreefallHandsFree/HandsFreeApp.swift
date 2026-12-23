@@ -24,7 +24,15 @@ enum HandsFreeMode: Hashable {
     var desktop: Bool { mode != .practice }
     var isActing: Bool { mode == .actions }
     var entered: Bool { isActing ? actions.entered : guide.entered }
-    @Published var selected: GuideTarget?
+    @Published var selected: GuideTarget? {
+        didSet { if selected != oldValue { automaticSteps = false } }
+    }
+    @Published var automaticSteps = false
+    var canAutomate: Bool {
+        guard isActing, let selected else { return false }
+        return HandsFreeActionBackend.supportsAutomaticTarget(selected)
+    }
+    var startTitle: String { isActing && automaticSteps ? "Start Hands-free" : mode.startTitle }
     @Published private(set) var targets: [GuideTarget] = []
     @Published private(set) var screenAllowed = false
     @Published private(set) var accessibilityAllowed = false
@@ -115,7 +123,7 @@ enum HandsFreeMode: Hashable {
         switch mode {
         case .practice: disarm("Click a color to try Glimmer, or start listening.")
         case .guide: disarm("Choose an app to use Desktop Guide.")
-        case .actions: disarm("Choose a visible app. Each action needs your approval.")
+        case .actions: disarm("Choose a visible app and how you want to approve actions.")
         }
         selected = nil
         refreshTargets()
@@ -125,7 +133,10 @@ enum HandsFreeMode: Hashable {
         guard !armed && !preparing else { disarm(); return }
         if desktop {
             refreshTargets()
-            guard canGuide else { runner.stop("Choose a running app and allow both permissions."); return }
+            guard canGuide, !automaticSteps || canAutomate else {
+                runner.stop("Choose a running app and allow both permissions.")
+                return
+            }
         }
         let token = UUID()
         generation = token
@@ -150,7 +161,7 @@ enum HandsFreeMode: Hashable {
                 lastAddressed = Date()
                 watch.start(now: ProcessInfo.processInfo.systemUptime)
                 if desktop, let selected {
-                    if isActing { actions.begin(selected) } else { guide.begin(selected) }
+                    if isActing { actions.begin(selected, automatic: automaticSteps) } else { guide.begin(selected) }
                     checkTarget()
                     guard token == generation else { return }
                 } else {
@@ -199,6 +210,7 @@ enum HandsFreeMode: Hashable {
         audioStream = nil
         mic.stop()
         mic.onChunk = nil
+        automaticSteps = false
         actions.end()
         guide.end()
         controller.reset()
@@ -224,7 +236,7 @@ struct LabWindow: View {
                 }
                 Spacer()
                 Button { session.toggle() } label: {
-                    Label(session.preparing ? "Cancel" : (session.armed ? "Mute" : session.mode.startTitle),
+                    Label(session.preparing ? "Cancel" : (session.armed ? "Mute" : session.startTitle),
                           systemImage: session.armed ? "mic.fill" : "mic")
                 }.controlSize(.large).tint(session.armed ? .red : .accentColor).buttonStyle(.borderedProminent)
                     .disabled(!micActive && session.desktop && (!session.canGuide || runner.busy))
@@ -256,7 +268,12 @@ struct LabWindow: View {
                 if session.armed { Text("MIC ON").font(.caption.bold()).foregroundStyle(.red) }
             }.frame(minHeight: 32)
             Divider()
-            if session.isActing {
+            if session.isActing && session.automaticSteps {
+                Text("Try “Freefall, search for blue sky.” Say “Actually, search for green hills” before typing starts.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Say “Stop” to cancel the remaining steps. Esc turns off the mic. Completed clicks and inserted text stay in place.")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+            } else if session.isActing {
                 Text("Try “Freefall, click the search field” or “Freefall, type blue sky.”")
                 Text("Say “Actually, type green hills” to revise. Say “Stop” to cancel, or press Esc to turn off the microphone. Text already inserted stays in place.")
                     .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)

@@ -52,6 +52,17 @@ struct ActionGateRequest: Encodable, Sendable {
     }
 }
 
+private struct SequenceCheck: Encodable, Sendable {
+    struct Step: Encodable, Sendable {
+        let kind, text: String
+    }
+    let steps: [Step]
+}
+
+private struct PreflightReply: Decodable, Sendable {
+    let ready: Bool
+}
+
 private struct GateDecision: Decodable, Sendable {
     let ok: Bool
     var error: String?
@@ -73,6 +84,20 @@ private struct GateDecision: Decodable, Sendable {
     func run(_ request: GuideRequest) async -> GuideReply {
         await exchange(request, module: "freefall.handsfree_guide", failure: GuideReply(error: "worker"),
                        timeout: GuideReply(error: "timeout"))
+    }
+
+    // Screen the entire request before the first capture. A ready reply
+    // cannot authorize any action. Each resolved target still needs its own gate.
+    func preflight(_ intents: [ScopedIntent]) async -> Bool {
+        let request = SequenceCheck(steps: intents.map {
+            switch $0 {
+            case .click(let name): return .init(kind: "click", text: name)
+            case .type(let literal): return .init(kind: "type", text: literal)
+            }
+        })
+        let deny = PreflightReply(ready: false)
+        let reply = await exchange(request, module: "freefall.handsfree_action_gate", failure: deny, timeout: deny)
+        return !Task.isCancelled && reply.ready
     }
 
     func allowsReview(_ request: ActionGateRequest) async -> Bool {

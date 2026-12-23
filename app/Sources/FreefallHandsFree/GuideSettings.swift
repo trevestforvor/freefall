@@ -23,7 +23,7 @@ struct GuideSettings: View {
                         Text(target.name).tag(Optional(target))
                     }
                 }.labelsHidden().frame(maxWidth: .infinity).controlSize(.large).disabled(locked)
-                Text(session.isActing ? "Start Actions, then bring the intended window forward. Stay in that window." :
+                Text(session.isActing ? "After starting, bring the intended window forward and keep it in front." :
                      "Start Guide, then switch to that app. Keep its window in front while asking.")
                     .foregroundStyle(.secondary)
             }
@@ -45,14 +45,23 @@ struct GuideSettings: View {
             }
             Divider()
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "hand.raised").foregroundStyle(session.isActing ? Color.orange : Color.secondary)
                 if session.isActing {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Approve each click or insertion").font(.headline)
-                        Text("Review the target and text before clicking to approve. Named controls and dictation use local checks. A visual request like “click the blue button” shares one window image and a description with Olares.")
-                            .font(.callout).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: session.automaticSteps ? "list.number" : "hand.raised")
+                        .foregroundStyle(.orange).frame(height: 22)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Hands-free steps", isOn: $session.automaticSteps)
+                            .font(.headline).toggleStyle(.switch).disabled(locked || !session.canAutomate)
+                        if session.automaticSteps {
+                            Text("Run up to five named steps without approval in this window. Anyone in earshot can give commands. Say “then” between steps. All checks stay on this Mac.")
+                        } else if session.selected != nil && !session.canAutomate {
+                            Text("Only reviewed actions are available in this app. A visual request shares one window image with Olares.")
+                        } else {
+                            Text("Approve each click or insertion. Named controls and dictation stay on this Mac. A visual request like “click the blue button” shares one window image with Olares.")
+                        }
                     }
+                    .font(.callout).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 } else {
+                    Image(systemName: "hand.raised").foregroundStyle(.secondary)
                     Text("Each question sends one window image and your request to Olares. A correction also includes the previous request. Audio stays on this Mac. Guide can point and answer, but can’t click or type.")
                         .font(.callout).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 }

@@ -29,7 +29,18 @@ import Testing
         try await exercise(interrupt: true, voice: voice)
     }
 
-    @MainActor private func exercise(interrupt: Bool, voice: URL? = nil) async throws {
+    @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["FREEFALL_SEQUENCE_FIXTURE"] == "1" &&
+        ProcessInfo.processInfo.environment["FREEFALL_SEQUENCE_WAV_DIR"] != nil))
+    func spokenSequencesStopAndCorrect() async throws {
+        _ = NSApplication.shared
+        try #require(CGPreflightScreenCaptureAccess() && AXIsProcessTrusted())
+        let dir = try #require(ProcessInfo.processInfo.environment["FREEFALL_SEQUENCE_WAV_DIR"])
+        let voice = URL(fileURLWithPath: dir, isDirectory: true)
+        try await exercise(interrupt: false, voice: voice, automatic: true)
+        try await exercise(interrupt: true, voice: voice, automatic: true)
+    }
+
+    @MainActor private func exercise(interrupt: Bool, voice: URL? = nil, automatic: Bool = false) async throws {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let root = folder.deletingLastPathComponent()
@@ -101,25 +112,57 @@ import Testing
 
         try await Task.sleep(for: .milliseconds(500))
         try #require(current() && matches("result-label", "No search yet"))
-        let focus = try await approved(.click("Search field"))
-        let focusCount = try await backend.perform(focus) { current() }
-        try #require(focusCount == 1)
-        for _ in 0..<20 where app.focused?.identifier != "search-field" {
-            try await Task.sleep(for: .milliseconds(50))
-            try #require(current())
+        if !automatic {
+            let focus = try await approved(.click("Search field"))
+            let focusCount = try await backend.perform(focus) { current() }
+            try #require(focusCount == 1)
+            try await Task.sleep(for: HandsFreeActionBackend.settleTime)
+            for _ in 0..<20 where app.focused?.identifier != "search-field" {
+                try await Task.sleep(for: .milliseconds(50))
+                try #require(current())
+            }
+            try #require(current() && app.focused?.identifier == "search-field")
         }
-        try #require(current() && app.focused?.identifier == "search-field")
 
         if let voice {
-            let panel = ActionReview()
-            let review = ReviewProbe(panel: panel)
-            let actions = DesktopActions(services: .local(checkout: root), capture: capture,
-                                         review: review, desktopUI: true)
+            let review = ReviewProbe(panel: automatic ? nil : ActionReview())
+            var services = ActionServices.local(checkout: root)
+            if automatic {
+                // Never allow an unexpected transcript to target anything
+                // beyond the fixed controls in this fresh child process.
+                let resolve = services.resolve
+                services.resolve = { intent, target, source, frame, context in
+                    guard current(), target == fixture, source === capture, context.automatic, context.hint == nil,
+                          frame.cropped, frame.windows == 1, capture.isCurrent(fixture, frame: frame) else {
+                        throw ScopedActionError.changed
+                    }
+                    let id: String
+                    switch intent {
+                    case .click(let name) where name.lowercased() == "search field":
+                        id = "search-field"
+                    case .click(let name) where ["search", "search button"].contains(name.lowercased()):
+                        id = "search-button"
+                    case .type(let literal) where ["blue sky", "green hills"].contains(literal.lowercased()):
+                        guard app.focused?.identifier == "search-field" else { throw ScopedActionError.changed }
+                        id = "search-field"
+                    default: throw ScopedActionError.blocked
+                    }
+                    let action = try await resolve(intent, target, source, frame, context)
+                    guard current(), capture.isCurrent(fixture, frame: frame),
+                          control(id)?.frame?.contains(action.point) == true else { throw ScopedActionError.changed }
+                    return action
+                }
+                services.locate = { _ in
+                    Issue.record("An automatic fixture request reached visual lookup")
+                    return GuideReply(error: "denied")
+                }
+            }
+            let actions = DesktopActions(services: services, capture: capture, review: review, desktopUI: true)
             let session = VoiceSession(runner: TurnRunner(), mic: NoCapture(), checkout: root, actions: actions)
             session.mode = .actions
             defer { session.disarm() }
             try await session.controller.checkHealth()
-            actions.begin(fixture)
+            actions.begin(fixture, automatic: automatic)
             try #require(actions.checkFocus() && actions.entered)
 
             @MainActor func wait(_ predicate: () -> Bool) async throws {
@@ -127,7 +170,7 @@ import Testing
                 while !predicate() && actions.entered && ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(10))
                 }
-                try #require(current() && predicate(), "Fixture action failed after \(review.previews.count) previews. \(actions.status)")
+                try #require(current() && predicate(), "Fixture action failed after \(review.previews.count) previews, \(actions.completedSteps) of \(actions.totalSteps) steps. \(actions.status)")
             }
 
             @MainActor func speak(_ clip: String) async throws {
@@ -140,6 +183,47 @@ import Testing
                     }
                     try #require(!session.controller.isClassifying)
                 }
+            }
+
+            if automatic {
+                // No approved() setup or review callbacks. The first native
+                // field focus must come from Silero, Phonon and the controller.
+                @MainActor func afterFocus() async throws {
+                    try await wait {
+                        actions.totalSteps == 3 && actions.completedSteps == 1 && actions.phase == .acting
+                    }
+                    try #require(app.focused?.identifier == "search-field" && matches("search-field", ""))
+                    try #require(matches("result-label", "No search yet") && review.previews.isEmpty)
+                }
+                if interrupt {
+                    try await speak("chain")
+                    try await afterFocus()
+                    try await speak("stop")
+                    try await wait { actions.phase == .ready }
+                    try await Task.sleep(for: .milliseconds(850))
+                    try #require(matches("search-field", "") && matches("result-label", "No search yet"))
+                }
+
+                try await speak("search")
+                if interrupt {
+                    try await afterFocus()
+                    try await speak("correction")
+                }
+                try await wait { actions.phase == .ready && actions.completedSteps == 3 }
+                let literal = try #require(control("search-field")?.value)
+                try #require(literal.lowercased() == (interrupt ? "green hills" : "blue sky"))
+                try #require(matches("result-label", "Results for " + literal))
+                try #require(actions.totalSteps == 3 && review.previews.isEmpty)
+                if !interrupt {
+                    // A second search cannot append to or replace the first
+                    // query, even if focusing the field auto-selects it.
+                    try await speak("search")
+                    try await wait { actions.phase == .ready && actions.totalSteps == 3 }
+                    try #require(actions.completedSteps == 1 && matches("search-field", literal))
+                    try #require(matches("result-label", "Results for " + literal))
+                }
+                try #require(matches("send-state", "Not sent") && control("confirm-send") == nil)
+                return
             }
 
             // Exercise the real panel and button without moving the system
@@ -240,6 +324,7 @@ import Testing
             Issue.record("An already consumed typing ticket ran twice")
         } catch ScopedActionError.interrupted {}
         try #require(matches("search-field", "blue sky"))
+        try await Task.sleep(for: HandsFreeActionBackend.settleTime)
         let search = try await approved(.click("Search"))
         let pressed = try await backend.perform(search) { current() }
         try #require(pressed == 1)
@@ -248,6 +333,7 @@ import Testing
             try #require(current())
         }
         try #require(matches("result-label", "Results for blue sky"))
+        try await Task.sleep(for: HandsFreeActionBackend.settleTime)
 
         let frame = try await capture.capture(fixture)
         try #require(current() && capture.isCurrent(fixture, frame: frame))
