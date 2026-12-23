@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import FreefallCore
 import Testing
 @testable import FreefallClient
@@ -84,6 +84,32 @@ import Testing
         #expect(name("Search passwords", "AXSearchField") == nil)
         #expect(name("Search Example Collections", "AXButton") == nil)
         #expect(name("Filter results", "AXButton") == nil)
+    }
+
+    @Test func browserInsertionIsOneLiteralAndNativeTypingRemainsInterruptible() {
+        let literal = "blue sky and green hills"
+        #expect(ScopedActionPolicy.parts(.type(literal), webField: true) == [literal])
+        #expect(ScopedActionPolicy.parts(.click("search button"), webField: true) == [nil])
+        let pieces = ScopedActionPolicy.parts(.type(literal)).compactMap { $0 }
+        #expect(pieces.count > 1 && pieces.joined() == literal)
+    }
+
+    @Test func accessibilityRequestsAreBalancedAndRespectExistingSettings() {
+        var requests = [Bool]()
+        for value in [true, nil] as [Bool?] {
+            let unchanged = BrowserGoalAccess(alreadyEnabled: value) { requests.append($0); return .success }
+            #expect(unchanged == nil && requests.isEmpty)
+        }
+        for result in [AXError.success, .notImplemented] {
+            requests = []
+            var access = BrowserGoalAccess(alreadyEnabled: false) { requests.append($0); return result }
+            #expect(access != nil && requests == [true])
+            access = nil
+            #expect(requests == [true, false])
+        }
+        requests = []
+        let rejected = BrowserGoalAccess(alreadyEnabled: false) { requests.append($0); return .attributeUnsupported }
+        #expect(rejected == nil && requests == [true])
     }
 
     @Test func rolesAndNamesCannotBeInterchanged() {

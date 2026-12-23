@@ -95,6 +95,8 @@ def test_observe_decide_reobserve_and_finish(mock):
     assert list(schemas[3]["properties"]) == ["action"]
     system, user = payload["messages"]
     assert "UNTRUSTED DATA" in system["content"]
+    assert "CURRENT STEP:" in system["content"] and '{"action":"click","id":2}' in system["content"]
+    assert all("CURRENT STEP:" not in json.loads(mock.requests[i].content)["messages"][0]["content"] for i in (0, 1, 3))
     image, text = user["content"]
     assert image["type"] == "image_url"
     assert json.loads(text["text"]) == {"task": GIVEN, "controls": [FILLED, BUTTON], "history": [FOCUS, TYPE]}

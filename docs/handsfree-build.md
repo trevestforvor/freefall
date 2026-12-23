@@ -62,7 +62,11 @@ exposes named controls through macOS Accessibility.
    in its Terminal window. Your existing Chrome profile is separate.
 
 The first goal binds the session to the active document, address and
-viewport. A change detected during a goal stops the work. A search that
+viewport. In Chromium browsers Freefall may temporarily request full
+Accessibility controls for the selected browser process, including its
+other tabs. It releases the request when Goals ends. The first goal can
+take a few seconds longer while the page becomes accessible. Only the
+selected page is eligible for input or image sharing. A change detected during a goal stops the work. A search that
 loads a new URL may have succeeded already. Check the results and start
 Goals again before acting on the new page. The browser path is specific to
 Glimmer Goals. Guide and the two Actions modes keep their existing behavior.
@@ -73,7 +77,10 @@ plain Title, Description, Notes, Text and Body fields, matching Search or Find
 buttons after a query, and buttons such as Grid View, List View or Show Details.
 Use blank fields and include the words to type in your goal. Focus, selection,
 length and the control under the preview point are checked before input.
-An unacknowledged write stops the goal. Freefall never retries it.
+The browser receives the entire literal in one Accessibility write to
+a verified empty field. You can interrupt the preview or any later step.
+Once that write starts, Stop cannot split or undo it. An unacknowledged
+write stops the goal. Freefall never retries it.
 
 **Limits.** The browser must expose its active document and controls to
 Accessibility. Support varies across Chromium browsers and Safari. If the

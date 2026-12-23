@@ -9,6 +9,8 @@ import Testing
     @Test(.enabled(if: ProcessInfo.processInfo.environment["FREEFALL_WEB_FIXTURE"] == "1"))
     func spokenWebGoals() async throws {
         _ = NSApplication.shared
+        // Run as a regular macOS client, like the packaged app.
+        _ = NSApp.setActivationPolicy(.regular)
         try #require(CGPreflightScreenCaptureAccess() && AXIsProcessTrusted())
         let env = ProcessInfo.processInfo.environment
         let dir = try #require(env["FREEFALL_WEB_WAV_DIR"])
@@ -34,7 +36,7 @@ import Testing
         }
         child.executableURL = executable
         child.arguments = ["--user-data-dir=\(profile.path)", "--no-first-run", "--no-default-browser-check",
-                           "--disable-sync", "--disable-background-networking", "--disable-extensions", "--force-renderer-accessibility",
+                           "--disable-sync", "--disable-background-networking", "--disable-extensions",
                            "--window-size=1060,780", page]
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
@@ -47,6 +49,7 @@ import Testing
         var launched: GuideTarget?
         let deadline = ContinuousClock.now + .seconds(25)
         var requestedFocus = false
+        defer { SecureFieldMask.restoreManualAccessibility() }
         var stage = "launch"
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(120))
@@ -56,11 +59,19 @@ import Testing
                   running.executableURL?.resolvingSymlinksInPath() == executable.resolvingSymlinksInPath()
             else { continue }
             stage = "local document"
+            // Let Chrome expose the active document lazily, as in the app.
             // Chrome may populate AXFocusedWindow before AXWindows.
             guard let window = app.node(kAXFocusedWindowAttribute), window.pid == pid,
-                  window.title.contains("Fieldguide — Search"),
-                  let web = window.first(maxNodes: 500, where: { $0.role == "AXWebArea" }),
-                  web.pid == pid, (web.attr("AXURL") as? URL)?.absoluteString == page else { continue }
+                  window.title.contains("Fieldguide — Search") else { continue }
+            WebGoalPage.requestDocument(app)
+            SecureFieldMask.enableManualAccessibility(pid: pid)
+            stage = running.isActive ? "page accessibility" : "browser activation"
+            guard let web = window.first(maxNodes: 500, where: { $0.role == "AXWebArea" }) else {
+                try await Task.sleep(for: .milliseconds(680))
+                continue
+            }
+            stage = "page URL"
+            guard web.pid == pid, (web.attr("AXURL") as? URL)?.absoluteString == page else { continue }
             stage = "foreground"
             if !running.isActive && !requestedFocus {
                 requestedFocus = true
@@ -117,6 +128,11 @@ import Testing
             guard document() != nil, ["show me results for blue sky", "find green hills"].contains(task),
                   request.controls.allSatisfy({ ["search button", "search field"].contains($0.label) })
             else { return GoalReply(error: "invalid") }
+            if request.history.last?.action == "type" {
+                #expect(request.controls.contains { $0.label == "search field" && $0.focused && !$0.empty } &&
+                             request.controls.contains { $0.label == "search button" },
+                             "Expected a focused query and an eligible Search button after typing.")
+            }
             let reply = await planner(request)
             decisions.append(reply.action ?? reply.error ?? "invalid")
             return reply

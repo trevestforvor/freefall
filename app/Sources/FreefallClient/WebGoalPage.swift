@@ -98,6 +98,12 @@ public struct WebGoalPage: @unchecked Sendable {
             address == other.address && viewport == other.viewport
     }
 
+    /// A new Chromium tab builds the basic AX tree on the first role query.
+    static func requestDocument(_ app: AXNode) {
+        _ = app.role
+        _ = app.focused
+    }
+
     static func read(_ target: GuideTarget) throws -> Self {
         try Task.checkCancellation()
         guard target.usesWebGoals, AXPermission.trusted, ProcessIdentity.of(target.id) == target.identity else {
@@ -158,12 +164,47 @@ public struct WebGoalPage: @unchecked Sendable {
     }
 }
 
+/// A Chromium button may be visible in basic mode but have no AXPress.
+/// Request complete controls once for this browser process, never system-wide.
+/// Chrome handles this attribute before forwarding it to AppKit, so the OS
+/// can return notImplemented even when Chrome received the request.
+/// See chrome/browser/chrome_browser_application_mac.mm in Chromium.
+final class BrowserGoalAccess {
+    private let release: () -> Void
+    let readyAt: ContinuousClock.Instant
+
+    init?(alreadyEnabled: Bool?, set: @escaping (Bool) -> AXError) {
+        guard alreadyEnabled == false else { return nil }
+        let result = set(true)
+        guard result == .success || result == .notImplemented else { return nil }
+        // Chrome coalesces assistive technology requests for two seconds.
+        readyAt = .now + .milliseconds(2400)
+        release = { _ = set(false) }
+    }
+
+    convenience init?(target: GuideTarget, app: AXNode) {
+        guard SecureFieldMask.chromiumBrowsers.contains(target.bundleID),
+              app.pid == target.id, app.attr(kAXFrontmostAttribute) as? Bool == true,
+              ProcessIdentity.of(target.id) == target.identity else { return nil }
+        let key = "AXEnhancedUserInterface"
+        self.init(alreadyEnabled: app.attr(key) as? Bool) { enabled in
+            guard ProcessIdentity.of(target.id) == target.identity else { return .invalidUIElement }
+            return AXUIElementSetAttributeValue(app.element, key as CFString,
+                                              enabled ? kCFBooleanTrue : kCFBooleanFalse)
+        }
+    }
+
+    deinit { release() }
+}
+
 /// Retained across speech interruption and replacement goals. Only ending
 /// the listening session permits a new tab/document to become the target.
 public actor WebGoalSession {
     typealias Reader = @Sendable (GuideTarget) async throws -> WebGoalPage
     private let read: Reader
     private var pinned: WebGoalPage?
+    private var browserAccess: BrowserGoalAccess?
+    private var requestedAccess = false
 
     public init() {
         read = { target in
@@ -183,7 +224,19 @@ public actor WebGoalSession {
             try await check()
             return pinned
         }
-        for attempt in 0...4 {
+        try Task.checkCancellation()
+        if !requestedAccess, SecureFieldMask.chromiumBrowsers.contains(target.bundleID),
+           ProcessIdentity.of(target.id) == target.identity {
+            let app = AXNode.application(pid: target.id)
+            AXUIElementSetMessagingTimeout(app.element, 0.15)
+            WebGoalPage.requestDocument(app)
+            browserAccess = BrowserGoalAccess(target: target, app: app)
+            requestedAccess = true
+        }
+        if let ready = browserAccess?.readyAt, ContinuousClock.now < ready {
+            try await Task.sleep(until: ready, clock: .continuous)
+        }
+        for attempt in 0...15 {
             do {
                 try Task.checkCancellation()
                 let page = try await read(target)
@@ -192,7 +245,7 @@ public actor WebGoalSession {
                 try pinned?.validate(page)
                 pinned = page
                 return page
-            } catch WebGoalError.page where attempt < 4 {
+            } catch WebGoalError.page where attempt < 15 {
                 try await Task.sleep(for: .milliseconds(160))
             }
         }

@@ -53,7 +53,7 @@ struct GuideSettings: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Up to five supported actions per goal without approval").font(.headline)
                         Text(session.selected?.usesWebGoals == true ?
-                             "Use one trusted page. Olares sees the page image, goal, controls and steps. Sites can react to clicks and typing. Restart Goals to change tabs. Anyone in earshot can give commands." :
+                             "Use one trusted page. Freefall may request full browser accessibility for this session. Olares sees the page image, goal, controls and steps. Anyone in earshot can give commands." :
                              "Glimmer works in one window. Each step sends your goal, a cropped window image, supported control names and locations, and completed steps to Olares. Audio stays on this Mac. Anyone in earshot can give commands.")
                             .font(.callout).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                     }

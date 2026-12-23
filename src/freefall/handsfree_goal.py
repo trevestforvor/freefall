@@ -234,9 +234,31 @@ def _schema(request: dict) -> dict:
     }
 
 
+def _prompt(request: dict) -> str:
+    history = request["history"]
+    if history and history[-1]["action"] == "type":
+        for control in request["controls"]:
+            if _SUBMIT.get(control["label"]) != history[-1]["label"]:
+                continue
+            try:
+                _check_target("click", control["id"], request)
+            except ValueError:
+                continue
+            # Sites with live results may already have completed the search.
+            # Give the planner the current eligible ID, never auto-submit it.
+            return _SYSTEM + (
+                "\nCURRENT STEP: The query was just typed. The search button has NOT been pressed. "
+                "For a results request, look for actual results outside the field. "
+                "A query in an input, a placeholder or a pending empty state does not count. "
+                f'If no results have loaded and the user wants a search, return {{"action":"click","id":{control["id"]}}}. '
+                "If the requested results are already visible, return done. If uncertain, return blocked."
+            )
+    return _SYSTEM
+
+
 async def _plan(provider: OlaresProvider, request: dict, frame: Frame) -> dict:
     _text(request["task"], 300, key=provider.headers()["authorization"].removeprefix("Bearer "))
-    messages = [Message("system", _SYSTEM), Message("user", json.dumps(request, ensure_ascii=False))]
+    messages = [Message("system", _prompt(request)), Message("user", json.dumps(request, ensure_ascii=False))]
     text = ""
     async for part in provider.stream(messages, images=[frame], max_tokens=600):
         if not isinstance(part, str) or len(text) + len(part) > MAX_REPLY:

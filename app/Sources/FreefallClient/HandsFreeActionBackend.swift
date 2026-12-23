@@ -191,7 +191,7 @@ enum ScopedActionError: LocalizedError {
         }
         guard check() else { throw ScopedActionError.interrupted }
         var count = 0
-        for piece in ScopedActionPolicy.parts(plan.session.intent) {
+        for piece in ScopedActionPolicy.parts(plan.session.intent, webField: plan.session.webField) {
             if count > 0 { try await Task.sleep(for: .milliseconds(90)) }
             guard check() else { throw ScopedActionError.interrupted }
             try await plan.session.issue(piece, input: input, check: check)
@@ -295,8 +295,10 @@ enum ScopedActionPolicy {
         !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
     }
 
-    static func parts(_ intent: ScopedIntent) -> [String?] {
+    static func parts(_ intent: ScopedIntent, webField: Bool = false) -> [String?] {
         guard case .type(let text) = intent else { return [nil] }
+        // A web field receives one complete value, never several replacements.
+        if webField { return [text] }
         var rest = text[...], pieces: [String?] = []
         while !rest.isEmpty {
             pieces.append(String(rest.prefix(6)))
@@ -395,6 +397,8 @@ private actor ScopedAXSession {
     nonisolated let automatic: Bool
     private let requireEmpty: Bool
     private let page: WebGoalPage?
+    nonisolated var webField: Bool { page != nil }
+    private var insertionAttribute: String { webField ? kAXValueAttribute : kAXSelectedTextAttribute }
 
     private struct State {
         let app, window: AXNode
@@ -547,7 +551,7 @@ private actor ScopedAXSession {
             guard page.viewport.contains(visible), rect == visible,
                   try attribute(node, kAXURLAttribute) == nil,
                   let canonical = WebGoalPolicy.name(name, role: role, subrole: subrole, metadata: info.name),
-                  button || node.isSettable(kAXSelectedTextAttribute)
+                  button || node.isSettable(insertionAttribute)
             else { return nil }
             name = canonical
         }
@@ -626,7 +630,7 @@ private actor ScopedAXSession {
         let field = bound.node
         var selection = CFRange()
         guard !bound.control.button, same(field, state.focus), field.attr(kAXFocusedAttribute) as? Bool == true,
-              field.isSettable(kAXSelectedTextAttribute),
+              field.isSettable(insertionAttribute),
               let value = field.attr(kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID(),
               AXValueGetValue(value as! AXValue, .cfRange, &selection),
               selection.location >= 0, selection.location < Int.max - 1024, selection.length == 0 else {
@@ -782,11 +786,20 @@ private actor ScopedAXSession {
             throw ScopedActionError.interrupted
         }
         try Task.checkCancellation()
-        // Exactly one mutation. A timeout or failed read-back is ambiguous,
-        // so no repeat, replacement, simulated event or alternate path.
+        // A timeout or failed read-back is ambiguous. Never replay a write
+        // or fall back to simulated key events or another attribute.
         let node = bound.node
         if let piece, let caret {
-            guard node.set(kAXSelectedTextAttribute, piece as CFString) else { throw ScopedActionError.uncertain }
+            if webField {
+                // Chromium can acknowledge AXSelectedText without inserting.
+                // Use AXValue only on a freshly verified, still-empty web
+                // field. A second piece or a partial literal is never valid.
+                guard automatic, requireEmpty, caret == 0, intent == .type(piece),
+                      try insertionPoint(bound, state) == 0 else { throw ScopedActionError.notEmpty }
+                try verifyLength(bound, 0)
+                try Task.checkCancellation()
+            }
+            guard node.set(insertionAttribute, piece as CFString) else { throw ScopedActionError.uncertain }
             let end = caret + piece.utf16.count
             if page != nil {
                 // Chromium may publish selection and length asynchronously.
