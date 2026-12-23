@@ -47,6 +47,10 @@ struct ActionResolution {
     var discover: @MainActor (GuideTarget, HandsFreeGuideCapture, CapturedFrame) async throws -> [GoalControl] = {
         _, _, _ in throw GoalFailure.unsupported
     }
+    var newWebSession: () -> WebGoalSession = { WebGoalSession() }
+    var discoverPage: @MainActor (GuideTarget, HandsFreeGuideCapture, CapturedFrame, WebGoalPage) async throws -> [GoalControl] = {
+        _, _, _, _ in throw GoalFailure.unsupported
+    }
     var plan: @MainActor (GoalRequest) async -> GoalReply = { _ in GoalReply(error: "config") }
 
     static func local(checkout: URL? = nil) -> Self {
@@ -64,6 +68,7 @@ struct ActionResolution {
            locate: { await GuideWorker(root: checkout).run($0) },
            preflight: { await GuideWorker(root: checkout).preflight($0) },
            discover: { try await backend.goalControls(target: $0, capture: $1, frame: $2) },
+           discoverPage: { try await backend.goalControls(target: $0, capture: $1, frame: $2, page: $3) },
            plan: { await GuideWorker(root: checkout).plan($0) })
     }
 

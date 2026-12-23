@@ -20,10 +20,13 @@ struct GuideSettings: View {
                 Picker("Shared app", selection: $session.selected) {
                     Text("Choose a visible app…").tag(GuideTarget?.none)
                     ForEach(session.targets) { target in
-                        Text(target.name).tag(Optional(target))
+                        let duplicate = session.targets.contains { $0.id != target.id && $0.name == target.name }
+                        Text(duplicate ? "\(target.name) (\(String(target.id)))" : target.name).tag(Optional(target))
                     }
                 }.labelsHidden().frame(maxWidth: .infinity).controlSize(.large).disabled(locked)
-                Text(session.isActing ? "After starting, bring the intended window forward and keep it in front." :
+                Text(session.mode == .goals && session.selected?.usesWebGoals == true ?
+                     "After starting, bring your browser forward and click an empty area of the page." :
+                     session.isActing ? "After starting, bring the intended window forward and keep it in front." :
                      "Start Guide, then switch to that app. Keep its window in front while asking.")
                     .foregroundStyle(.secondary)
             }
@@ -49,7 +52,9 @@ struct GuideSettings: View {
                     Image(systemName: "scope").foregroundStyle(.orange).frame(height: 20)
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Up to five supported actions per goal without approval").font(.headline)
-                        Text("Glimmer works in one window. Each step sends your goal, a cropped window image, supported control names and locations, and completed steps to Olares. Audio stays on this Mac. Anyone in earshot can give commands.")
+                        Text(session.selected?.usesWebGoals == true ?
+                             "Use one trusted page. Olares sees the page image, goal, controls and steps. Sites can react to clicks and typing. Restart Goals to change tabs. Anyone in earshot can give commands." :
+                             "Glimmer works in one window. Each step sends your goal, a cropped window image, supported control names and locations, and completed steps to Olares. Audio stays on this Mac. Anyone in earshot can give commands.")
                             .font(.callout).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                     }
                 } else if session.isActing {

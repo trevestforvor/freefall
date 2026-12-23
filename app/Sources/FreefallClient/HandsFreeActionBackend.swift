@@ -45,6 +45,7 @@ public struct GoalControl: Encodable, Sendable {
 /// executor actor. All AX reads and mutations use freshly resolved controls.
 private struct GoalBinding: @unchecked Sendable {
     let batch: UUID
+    let page: WebGoalPage?
     let window: AXUIElement
     let focus: AXUIElement?
     let element: AXUIElement
@@ -108,19 +109,20 @@ enum ScopedActionError: LocalizedError {
     /// Discovery retires old choices, but leaves the preceding successful
     /// action available to the focus/caret continuity check in prepare().
     public func goalControls(target: GuideTarget, capture: HandsFreeGuideCapture,
-                             frame: CapturedFrame) async throws -> [GoalControl] {
+                             frame: CapturedFrame, page: WebGoalPage? = nil) async throws -> [GoalControl] {
         guard !running else { throw ScopedActionError.interrupted }
         ticket = nil
         catalog = nil
         try Task.checkCancellation()
-        guard Self.supportsAutomaticTarget(target) else { throw ScopedActionError.blocked }
+        guard Self.supportsAutomaticTarget(target), target.usesWebGoals == (page != nil),
+              page == nil || page?.target == target else { throw ScopedActionError.blocked }
         guard frame.cropped, frame.windows == 1, let window = capture.actionWindow(target, frame: frame)
         else { throw ScopedActionError.changed }
         let batch = UUID()
         catalog = (batch, ObjectIdentifier(capture), target, window, frame.seq, frame.mapping)
         // A read-only session has no executable intent or ticket.
         let session = ScopedAXSession(target: target, window: window, intent: .click(""),
-                                      automatic: true, requireEmpty: false)
+                                      automatic: true, requireEmpty: false, page: page)
         let choices = try await session.discover(mapping: frame.mapping, batch: batch)
         try Task.checkCancellation()
         guard catalog?.batch == batch, capture.isCurrent(target, frame: frame) else { throw ScopedActionError.changed }
@@ -165,7 +167,8 @@ enum ScopedActionError: LocalizedError {
         let id = UUID()
         ticket = id
         let session = ScopedAXSession(target: target, window: window, intent: intent,
-                                      automatic: automatic, requireEmpty: requireEmpty || goalControl != nil)
+                                      automatic: automatic, requireEmpty: requireEmpty || goalControl != nil,
+                                      page: goalControl?.binding?.page)
         let proposal = try await session.prepare(hint: hint, after: after?.session, goal: goalControl)
         try Task.checkCancellation()
         guard ticket == id, capture.isCurrent(target, frame: frame) else { throw ScopedActionError.changed }
@@ -391,6 +394,7 @@ private actor ScopedAXSession {
     nonisolated let window: GuideWindow
     nonisolated let automatic: Bool
     private let requireEmpty: Bool
+    private let page: WebGoalPage?
 
     private struct State {
         let app, window: AXNode
@@ -406,12 +410,13 @@ private actor ScopedAXSession {
     private var selected: Bound?
     private var caret: Int?
 
-    init(target: GuideTarget, window: GuideWindow, intent: ScopedIntent, automatic: Bool, requireEmpty: Bool) {
+    init(target: GuideTarget, window: GuideWindow, intent: ScopedIntent, automatic: Bool, requireEmpty: Bool, page: WebGoalPage?) {
         self.target = target
         self.window = window
         self.intent = intent
         self.automatic = automatic
         self.requireEmpty = requireEmpty
+        self.page = page
     }
 
     // Retain an immutable AX identity only for CFEqual. All live AX calls use
@@ -492,10 +497,23 @@ private actor ScopedAXSession {
         if let n = try attribute(w, "AXWindowNumber") as? NSNumber, n.uint32Value != window.number {
             throw ScopedActionError.changed
         }
+        if let page {
+            guard page.target == target, CFEqual(page.window, w.element) else { throw WebGoalError.changed }
+            try page.verify()
+        }
         guard !Executor.secureOrUnread(pid: target.id, lastSecure: false, read: {
             SecureFieldMask.focusedField(.app($0), Executor.focusAX)
+        }, pageClean: { id in
+            guard let page, id == SecureFieldMask.identity(page.root) else { return false }
+            return SecureFieldMask.checkRememberedPage(id) == .clean
         }) else { throw ScopedActionError.blocked }
-        let focus = try app.focused.map(timed)
+        var focus = try app.focused.map(timed)
+        // Some renderers report the document at application level and the
+        // focused field one level below. Accept only an explicit focused node.
+        if let page, let root = focus, CFEqual(root.element, page.root),
+           let child = root.node(kAXFocusedUIElementAttribute), child.attr(kAXFocusedAttribute) as? Bool == true {
+            focus = try timed(child)
+        }
         if let initial, !same(initial.window, w) || !same(initial.focus, focus) { throw ScopedActionError.changed }
         return State(app: app, window: w, focus: focus)
     }
@@ -505,12 +523,13 @@ private actor ScopedAXSession {
     private func inspect(_ node: AXNode, in state: State) throws -> Bound? {
         let role = node.role
         let button = role == "AXButton"
-        guard button || ["AXTextField", "AXSearchField", "AXTextArea"].contains(role),
+        guard button || ["AXTextField", "AXSearchField", "AXTextArea"].contains(role) ||
+                (page != nil && role == "AXComboBox"),
               !Executor.mayBeSecure(node), node.attr(kAXEnabledAttribute) as? Bool == true,
               same(node.node(kAXWindowAttribute), state.window) else { return nil }
         let subrole = try attribute(node, kAXSubroleAttribute) as? String ?? ""
         guard button ? subrole.isEmpty : ["", "AXSearchField", "AXTextField", "AXTextArea"].contains(subrole),
-              let info = ElementReader.snapshot(node), info.pid == target.id, info.role == role, info.enabled,
+              var info = ElementReader.snapshot(node), info.pid == target.id, info.role == role, info.enabled,
               !ScopedActionPolicy.sensitive(info.name), let rect = node.frame,
               let area = window.area else { return nil }
         let visible = rect.intersection(window.bounds).intersection(
@@ -518,8 +537,20 @@ private actor ScopedAXSession {
         guard !visible.isNull, visible.width >= 4, visible.height >= 4 else { return nil }
         let fields = info.name.components(separatedBy: "\u{1F}")
         guard fields.count == 4 else { return nil }
-        let name = fields.prefix(3).first { !$0.isEmpty } ?? ""
+        var name = fields.prefix(3).first { !$0.isEmpty } ?? ""
         guard name.isEmpty || ScopedActionPolicy.plain(name, limit: 60) else { return nil }
+        if let page {
+            // Bind DOM identity locally. Never share arbitrary labels, values
+            // or identifiers from the page with the planner as trusted names.
+            let dom = try attribute(node, "AXDOMIdentifier") as? String ?? ""
+            info.name += "\u{1F}" + dom
+            guard page.viewport.contains(visible), rect == visible,
+                  try attribute(node, kAXURLAttribute) == nil,
+                  let canonical = WebGoalPolicy.name(name, role: role, subrole: subrole, metadata: info.name),
+                  button || node.isSettable(kAXSelectedTextAttribute)
+            else { return nil }
+            name = canonical
+        }
         if button {
             guard ScopedActionPolicy.buttons.contains(ScopedActionPolicy.normalized(name)),
                   node.actions.contains(kAXPressAction) else { return nil }
@@ -539,17 +570,26 @@ private actor ScopedAXSession {
         guard let hit = state.app.element(at: bound.control.point) else { throw ScopedActionError.changed }
         var cursor = try timed(hit)
         var seen = false
-        for _ in 0..<24 {
+        var seenPage = false
+        for _ in 0..<(page == nil ? 24 : 48) {
             if same(cursor, state.window) {
-                guard seen else { throw ScopedActionError.changed }
+                guard seen, seenPage == (page != nil) else { throw ScopedActionError.changed }
                 return
             }
             let role = cursor.role
             let subrole = try attribute(cursor, kAXSubroleAttribute) as? String ?? ""
             guard !role.isEmpty, !ElementContext.isSecure(role: role, subrole: subrole),
                   ElementContext.layer(role: role, subrole: subrole) == nil,
-                  !["AXWebArea", "AXMenuBar", "AXMenuItem", "AXLink", "AXBrowser", "AXApplication"].contains(role),
+                  !["AXMenuBar", "AXMenuItem", "AXLink", "AXBrowser", "AXApplication"].contains(role),
                   let parent = cursor.parent else { throw ScopedActionError.blocked }
+            if role == "AXWebArea" {
+                guard let page, seen, !seenPage, CFEqual(page.root, cursor.element) else {
+                    throw ScopedActionError.blocked
+                }
+                seenPage = true
+            } else if page != nil && ["AXToolbar", "AXSheet", "AXTabGroup"].contains(role) {
+                throw ScopedActionError.blocked
+            }
             if same(cursor, bound.node) { seen = true }
             else if !seen && !["AXStaticText", "AXImage", "AXGroup"].contains(role) { throw ScopedActionError.changed }
             cursor = try timed(parent)
@@ -603,7 +643,7 @@ private actor ScopedAXSession {
     }
 
     private func controls(in state: State) throws -> [Bound] {
-        var stack = [state.window], candidates = [Bound]()
+        var stack = page.map { [AXNode($0.root)] } ?? [state.window], candidates = [Bound]()
         let deadline = ContinuousClock.now + .seconds(2)
         var budget = 700
         while let item = stack.popLast() {
@@ -614,7 +654,15 @@ private actor ScopedAXSession {
             let role = node.role
             let subrole = try attribute(node, kAXSubroleAttribute) as? String ?? ""
             guard !role.isEmpty else { throw ScopedActionError.changed }
-            if ElementContext.isSecure(role: role, subrole: subrole) || role == "AXWebArea" { continue }
+            if let page {
+                // Never recurse into another document, even a same-origin iframe.
+                guard (role != "AXWebArea" || CFEqual(node.element, page.root)),
+                      !ElementContext.isSecure(role: role, subrole: subrole),
+                      !["AXIframe", "AXSheet", "AXDialog", "AXMenu"].contains(role) else {
+                    throw WebGoalError.unsafe
+                }
+                if role == "AXLink" { continue }
+            } else if ElementContext.isSecure(role: role, subrole: subrole) || role == "AXWebArea" { continue }
             if ElementContext.layer(role: role, subrole: subrole) != nil { throw ScopedActionError.blocked }
             if let control = try inspect(node, in: state) { candidates.append(control) }
             if AXNode.textRoles.contains(role) || ["AXButton", "AXStaticText", "AXImage"].contains(role) { continue }
@@ -650,7 +698,7 @@ private actor ScopedAXSession {
             if focused && result.contains(where: { $0.focused }) { throw ScopedActionError.changed }
             var choice = GoalControl(id: result.count + 1, label: label, x: pixel.x, y: pixel.y,
                                      focused: focused, empty: emptyField(bound))
-            choice.binding = GoalBinding(batch: batch, window: state.window.element, focus: state.focus?.element,
+            choice.binding = GoalBinding(batch: batch, page: page, window: state.window.element, focus: state.focus?.element,
                                          element: bound.node.element, info: bound.info,
                                          subrole: bound.subrole, control: bound.control)
             result.append(choice)
@@ -738,12 +786,22 @@ private actor ScopedAXSession {
         // so no repeat, replacement, simulated event or alternate path.
         let node = bound.node
         if let piece, let caret {
-            guard node.set(kAXSelectedTextAttribute, piece as CFString),
-                  (try? insertionPoint(bound, state)) == caret + piece.utf16.count else {
-                throw ScopedActionError.uncertain
+            guard node.set(kAXSelectedTextAttribute, piece as CFString) else { throw ScopedActionError.uncertain }
+            let end = caret + piece.utf16.count
+            if page != nil {
+                // Chromium may publish selection and length asynchronously.
+                // Wait for acknowledgement only. Never replay a write.
+                let deadline = ContinuousClock.now + .milliseconds(450)
+                while (try? insertionPoint(bound, state)) != end || (try? verifyLength(bound, end)) == nil {
+                    guard ContinuousClock.now < deadline else { throw ScopedActionError.uncertain }
+                    try await Task.sleep(for: .milliseconds(25))
+                    guard await check() else { throw ScopedActionError.interrupted }
+                    _ = try current()
+                }
             }
-            if requireEmpty { try verifyLength(bound, caret + piece.utf16.count) }
-            self.caret = caret + piece.utf16.count
+            guard (try? insertionPoint(bound, state)) == end else { throw ScopedActionError.uncertain }
+            if requireEmpty { try verifyLength(bound, end) }
+            self.caret = end
         } else if piece == nil {
             let success = bound.control.button ? node.perform(kAXPressAction) :
                 node.set(kAXFocusedAttribute, kCFBooleanTrue)

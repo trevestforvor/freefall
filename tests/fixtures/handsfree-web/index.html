@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Fieldguide — Search</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #faf9f4; color: #173d33; font: 16px system-ui, sans-serif }
+    header { padding: 18px 6%; border-bottom: 1px solid #d3dcd4; display: flex; align-items: center; justify-content: space-between }
+    strong { font: 600 23px Georgia, serif; letter-spacing: -.7px }
+    main { width: min(86%, 660px); margin: 7vh auto }
+    small { color: #466453; font-size: 12px; letter-spacing: 1.4px; text-transform: uppercase; font-weight: 600 }
+    h1 { margin: 12px 0 24px; font: normal clamp(34px, 5vw, 54px)/1.1 Georgia, serif; letter-spacing: -1.5px }
+    form { display: flex; gap: 10px }
+    input, button { border: 1px solid #80958a; border-radius: 9px; font: inherit; padding: 14px 18px }
+    input { flex: 1; min-width: 0; color: #173d33; background: white }
+    input:focus, button:focus-visible { outline: 3px solid #357462; outline-offset: 2px }
+    button { cursor: pointer; background: #185642; color: white; font-weight: 600 }
+    button:hover { background: #103a2c }
+    #send { font-size: 14px; color: #173d33; background: transparent; padding: 8px 18px }
+    #result { font-size: 21px; font-weight: 500; margin: 30px 0 16px; overflow-wrap: anywhere }
+    svg { width: 100%; border-radius: 14px; display: block }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Fieldguide</strong>
+    <button id="send" type="button">Send</button>
+  </header>
+  <main>
+    <small>Landscape collection</small>
+    <h1>Find a landscape</h1>
+    <form role="search">
+      <input type="search" aria-label="Search" id="q" name="q" autocomplete="off" placeholder="Search" required>
+      <button type="submit">Search</button>
+    </form>
+    <p id="result" role="status">No search yet</p>
+    <svg viewBox="0 0 660 185" aria-hidden="true">
+      <rect width="660" height="185" fill="#cbe4eb"/>
+      <circle cx="480" cy="66" r="37" fill="#fff6d6"/>
+      <path d="M0 88Q110 22 280 98T660 75V185H0Z" fill="#9bbfa1"/>
+      <path d="M0 120Q128 72 328 132Q545 59 660 109V185H0Z" fill="#579078"/>
+      <path d="M0 112Q143 115 257 158Q475 107 660 145V185H0Z" fill="#225848"/>
+    </svg>
+  </main>
+  <script>
+    const result = document.getElementById('result');
+    document.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault();
+      const query = document.getElementById('q').value.trim();
+      result.textContent = 'Results for ' + query;
+      document.title = 'Fieldguide — ' + result.textContent;
+    });
+    // A harmless negative case. This button never sends anything.
+    document.getElementById('send').addEventListener('click', () => {
+      document.title = result.textContent = 'Unexpected Send click';
+    });
+  </script>
+</body>
+</html>

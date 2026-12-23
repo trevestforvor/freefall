@@ -24,6 +24,7 @@ import FreefallClient
     private let stepPause: Duration
     private var typingStarted = false
     private var goalPending = false
+    private var web: WebGoalSession?
 
     private enum Program {
         case fixed([ScopedIntent])
@@ -71,6 +72,7 @@ import FreefallClient
         }
         self.automatic = automatic
         self.goals = goals
+        web = goals && selected.usesWebGoals ? services.newWebSession() : nil
         target = selected
         phase = .switching
         let mode = goals ? "Glimmer Goals" : (automatic ? "hands-free steps" : "reviewed actions")
@@ -162,6 +164,7 @@ import FreefallClient
         invalidate()
         automatic = false
         goals = false
+        web = nil
         goalPending = false
         completedSteps = 0
         totalSteps = 0
@@ -337,14 +340,26 @@ import FreefallClient
                 for index in 0...GlimmerGoal.limit {
                     try Task.checkCancellation()
                     let step = "\(index + 1)"
+                    let web = self.web
+                    let page = try await web?.beforeCapture(target)
                     let frame = try await observe(target, window, token, deadline, step: step)
-                    let controls = try await services.discover(target, capture, frame)
+                    let controls: [GoalControl]
+                    let shared: CapturedFrame
+                    if let web, let page {
+                        controls = try await services.discoverPage(target, capture, frame, page)
+                        shared = try await web.share(frame, controls: controls, first: index == 0)
+                    } else {
+                        guard !target.usesWebGoals else { throw ActionFailure.denied }
+                        controls = try await services.discover(target, capture, frame)
+                        shared = frame
+                    }
                     guard current(target, token, deadline) else { throw ActionFailure.changed }
-                    let request = try goal.request(frame, controls: controls)
+                    let request = try goal.request(shared, controls: controls)
                     status = index == 0 ? "Glimmer is planning in \(target.name)…" :
                         "Glimmer is checking the result of step \(index)…"
                     overlay?.model.set(state: .working, text: index == 0 ? "Glimmer · Planning" : "Checking result")
                     let reply = await services.plan(request)
+                    try await web?.check()
                     guard current(target, token, deadline) else { throw ActionFailure.changed }
                     guard let proposal = try goal.decide(reply, controls: controls) else {
                         totalSteps = completedSteps
@@ -367,7 +382,12 @@ import FreefallClient
         } catch {
             guard generation == token, !Task.isCancelled else { return }
             let message = (error as? LocalizedError)?.errorDescription ?? "Action stopped. Please check the window."
-            cancel(message)
+            if let failure = error as? WebGoalError, failure == .unsafe || failure == .changed {
+                end()
+                onStop?(message + " Microphone off.")
+            } else {
+                cancel(message)
+            }
         }
     }
 
@@ -381,6 +401,9 @@ import FreefallClient
 
     private func observe(_ target: GuideTarget, _ window: CGWindowID, _ token: UUID,
                          _ deadline: ContinuousClock.Instant, step: String) async throws -> CapturedFrame {
+        // A delayed page check must not overwrite a newer .hearing or .off.
+        try Task.checkCancellation()
+        guard generation == token else { throw ActionFailure.changed }
         phase = .planning
         if completedSteps > 0 { try await Task.sleep(for: HandsFreeActionBackend.settleTime) }
         try Task.checkCancellation()

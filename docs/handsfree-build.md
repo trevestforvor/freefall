@@ -32,12 +32,57 @@ modes start with the microphone off.
 
 Each goal has a 75-second limit and allows up to five actions plus one
 final observation. Glimmer selects one control ID at a time from the
-[supported native controls](#hands-free-steps) in the current window.
-The Mac rechecks the target and can veto each step. Glimmer cannot click
-arbitrary pixels, act in a web page or use controls such as Send or Delete.
+[supported native controls](#hands-free-steps) or the supported page
+controls below. The Mac rechecks the target and can veto each step.
+Glimmer cannot click arbitrary pixels or use controls such as Send or Delete.
 It can type once per goal. The text must come from the current request,
 and the Mac must verify that the focused field is empty. Use an app that
 exposes named controls through macOS Accessibility.
+
+## Try Glimmer on a web page
+
+1. Open a trusted HTTPS page with an empty search box and a Search button.
+   Try Google Chrome first. For a local practice page, run the command below
+   from the checkout. It opens a fresh Chrome profile with page accessibility
+   enabled and serves only the sample HTML on a temporary loopback port.
+
+   ```sh
+   .venv/bin/python -I tests/fixtures/handsfree-web/serve.py --demo
+   ```
+
+2. Choose **Glimmer Goals**, refresh **Shared app** and select your browser.
+   If Chrome appears twice, match the number printed by the demo.
+   Choose **Start Goals**, switch to the intended window within 30 seconds
+   and click the page background so the address bar is out of focus.
+3. Say **“Freefall, show me results for blue sky.”** Watch the preview before
+   each action. Say **“Stop”** to cancel or **“Actually, find green hills”**
+   to replace a pending search before typing begins. After typing starts,
+   check what remains in the field before making a fresh request.
+4. Press **Esc** to mute. To close the practice browser, press **Control-C**
+   in its Terminal window. Your existing Chrome profile is separate.
+
+The first goal binds the session to the active document, address and
+viewport. A change detected during a goal stops the work. A search that
+loads a new URL may have succeeded already. Check the results and start
+Goals again before acting on the new page. The browser path is specific to
+Glimmer Goals. Guide and the two Actions modes keep their existing behavior.
+
+**What works.** The page must expose uniquely named, visible, enabled controls
+through macOS Accessibility. Examples include Search, Find and Filter fields,
+plain Title, Description, Notes, Text and Body fields, matching Search or Find
+buttons after a query, and buttons such as Grid View, List View or Show Details.
+Use blank fields and include the words to type in your goal. Focus, selection,
+length and the control under the preview point are checked before input.
+An unacknowledged write stops the goal. Freefall never retries it.
+
+**Limits.** The browser must expose its active document and controls to
+Accessibility. Support varies across Chromium browsers and Safari. If the
+page cannot be read, focus the document or try the accessible Chrome demo.
+Browser toolbars, links, embedded frames, login and payment pages, protected
+fields, arbitrary editors and generic form submissions are outside this mode.
+Only HTTPS and local loopback HTTP are eligible. Site scripts can react to
+focus, typing or a click, and a page can mislabel its controls. Only use
+trusted pages with content you are comfortable sharing with Olares.
 
 ## Try Desktop Guide
 
@@ -167,7 +212,10 @@ still react to typing or a button press, so avoid sensitive workflows.
   image of the selected window, eligible control names, locations and
   focus or empty-field status, and the steps completed for this goal to
   the configured Olares endpoint. Images can include newly entered text
-  and results. Audio stays on the Mac. To give the steps yourself and keep
+  and results. For browsers, the Mac masks pixels outside the verified page
+  viewport before sending each image. The document URL, browser identifiers
+  and Accessibility handles stay out of the request. A URL or personal data
+  printed inside the page can still be visible. Audio stays on the Mac. To give the steps yourself and keep
   planning on this Mac, choose **Actions** and enable **Hands-free steps**.
 - For each accepted Desktop Guide question, the Mac requests **one image**
   of the chosen process's front normal window on one display, using
@@ -269,7 +317,7 @@ Run the offline suites after installing the development dependencies.
 
 ```sh
 uv pip install --python .venv/bin/python -e '.[dev]'
-sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide|GlimmerGoal'
+sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|ActionSequence|DesktopGuide|GlimmerGoal|WebGoal'
 .venv/bin/python -m pytest tests/test_handsfree*.py
 ```
 
@@ -294,6 +342,12 @@ sh scripts/test_handsfree_fixture.sh speech
 sh scripts/test_handsfree_fixture.sh sequences
 sh scripts/test_handsfree_fixture.sh goals
 ```
+
+With the desktop free and Google Chrome installed, run the opt-in web
+test with `sh scripts/test_handsfree_web.sh`. It creates disposable Chrome
+profiles, uses generated speech and checks the local page title after a
+search, a stop and a replacement goal. It sends only the local fixture page
+image and generated goal context to the configured Olares planner.
 
 For a manual trial, open `app/build/HandsFreeFixture.app` after running a
 fixture command. Choose the fixture under **Shared app** and bring its
