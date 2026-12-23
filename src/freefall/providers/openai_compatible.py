@@ -41,6 +41,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
 
 
 class OpenAICompatibleProvider:
+    strict_sse = False
     supports_images = True
     supports_audio_in = False
     vendor = "openai-compatible"
@@ -101,6 +102,7 @@ class OpenAICompatibleProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            strict=self.strict_sse,
         ):
             if "error" in ev:
                 err = ev["error"]

@@ -42,6 +42,7 @@ let package = Package(
     products: [
         .library(name: "FreefallCore", targets: ["FreefallCore"]),
         .library(name: "FreefallClient", targets: ["FreefallClient"]),
+        .executable(name: "FreefallHandsFree", targets: ["FreefallHandsFree"]),
         .executable(name: "FreefallApp", targets: ["FreefallApp"]),
         .executable(name: "freefall-client", targets: ["freefall-client"]),
         .executable(name: "FixtureApp", targets: ["FixtureApp"]),
@@ -72,6 +73,8 @@ let package = Package(
             swiftSettings: v5,
             linkerSettings: [.linkedFramework("Carbon"), .linkedFramework("Security")]
         ),
+        .executableTarget(name: "FreefallHandsFree", dependencies: ["FreefallClient"], swiftSettings: v5),
+        .testTarget(name: "HandsFreeTests", dependencies: ["FreefallHandsFree", "FreefallClient"], swiftSettings: testSwift, linkerSettings: testLink),
         .executableTarget(name: "freefall-client", dependencies: ["FreefallCore", "FreefallClient"], swiftSettings: v5),
         .executableTarget(name: "FixtureApp", swiftSettings: v5),
         .testTarget(name: "FreefallAppTests", dependencies: ["FreefallApp"], swiftSettings: testSwift, linkerSettings: testLink),

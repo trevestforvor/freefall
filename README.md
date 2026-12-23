@@ -1,3 +1,6 @@
+> **HandsFree development branch for macOS**
+> [Build and try the voice prototype](docs/handsfree-build.md) with local Phonon and Muse Glimmer 1.5 on Olares. This branch adds a separate two-button practice app. The download and installation links below are for upstream Freefall.
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">

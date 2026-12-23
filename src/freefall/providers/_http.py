@@ -45,18 +45,19 @@ def _origin(url: str) -> str:
     return f"{target.scheme}://{target.netloc.decode('ascii')}"
 
 
-def client(base_url: str = "") -> httpx.AsyncClient:
+def client(base_url: str = "", *, direct: bool = False) -> httpx.AsyncClient:
     """One pooled client per base URL and event loop so TLS sessions are reused."""
     loop = asyncio.get_running_loop()
-    entry = _clients.get(base_url)
+    pool_id = f"direct:{base_url}" if direct else base_url
+    entry = _clients.get(pool_id)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
+            trust_env=not direct and not _is_loopback(httpx.URL(base_url).host),
         )
-        _clients[base_url] = (loop, c)
+        _clients[pool_id] = (loop, c)
     else:
         c = entry[1]
     return c
@@ -94,9 +95,10 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
-async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
+async def _sse_data(resp: httpx.Response, *, strict: bool = False) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
+    finished = False
     async for line in resp.aiter_lines():
         if not line:
             yield None
@@ -106,8 +108,11 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
+                finished = True
                 break
             yield data
+    if strict and not finished:
+        raise ProviderError("Incomplete event stream")
     if not saw_data:
         kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
         raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
@@ -133,13 +138,17 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    strict: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
-    c = client(base_url or _origin(url))
+    origin = base_url or _origin(url)
+    c = client(origin, direct=True) if strict else client(origin)
     async with c.stream("POST", url, headers=headers, json=payload) as resp:
         if timing:
             timing.mark_headers()
+        if strict and resp.status_code != 200:
+            raise ProviderError("Unexpected inference status", status=resp.status_code)
         if resp.status_code >= 400:
             body = await resp.aread()
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
@@ -151,7 +160,7 @@ async def sse_json(
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        async for data in _sse_data(resp, strict=strict):
             if data is None:
                 if not pending:
                     continue
@@ -169,9 +178,13 @@ async def sse_json(
                 # Only an incomplete first line can continue after a newline.
                 if data is not None and exc.pos == len(raw):
                     pending.append(data)
+                elif strict:
+                    raise ProviderError("Malformed inference event") from exc
                 continue
             if isinstance(event, dict):
                 yield event
+            elif strict:
+                raise ProviderError("Invalid inference event")
 
 
 async def post_json(
