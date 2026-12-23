@@ -10,6 +10,10 @@ public final class UserInputTap {
     public var onDecision: ((InputArbiter.Decision, ObservedInput) -> Void)?
     /// Every Esc the user presses (not ours): stops speech and clears ink.
     public var onEscape: (() -> Void)?
+    /// A gap in observation invalidates in-flight HandsFree approvals.
+    public var onInterruption: (() -> Void)?
+    public var isObserving: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
+
     /// Whether the session is planning or running a command the user can interrupt.
     public var agentBusy: () -> Bool = { false }
     public private(set) var arbiter = InputArbiter()
@@ -82,6 +86,7 @@ public final class UserInputTap {
             let me = Unmanaged<UserInputTap>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                 if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                me.onInterruption?()
             } else if let o = UserInputTap.observe(type, event, time: me.clock.now()) {
                 me.handle(o)
             }

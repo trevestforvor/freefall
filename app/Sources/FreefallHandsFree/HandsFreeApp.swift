@@ -3,11 +3,27 @@ import AVFoundation
 import FreefallClient
 import SwiftUI
 
+enum HandsFreeMode: Hashable {
+    case practice, guide, actions
+
+    var startTitle: String {
+        switch self {
+        case .practice: return "Start listening"
+        case .guide: return "Start Guide"
+        case .actions: return "Start Actions"
+        }
+    }
+}
+
 @MainActor final class VoiceSession: ObservableObject {
     let runner: TurnRunner
     let controller: HandsFreeController
     let guide: DesktopGuide
-    @Published var desktop = false
+    let actions: DesktopActions
+    @Published var mode: HandsFreeMode = .practice
+    var desktop: Bool { mode != .practice }
+    var isActing: Bool { mode == .actions }
+    var entered: Bool { isActing ? actions.entered : guide.entered }
     @Published var selected: GuideTarget?
     @Published private(set) var targets: [GuideTarget] = []
     @Published private(set) var screenAllowed = false
@@ -25,27 +41,39 @@ import SwiftUI
     @Published private(set) var transcribing = false
 
     init(runner: TurnRunner, mic: any MicrophoneStreaming = MicStreamer(), checkout: URL? = nil,
-         guide: DesktopGuide? = nil) {
+         guide: DesktopGuide? = nil, actions: DesktopActions? = nil) {
+        self.actions = actions ?? DesktopActions(checkout: checkout)
         self.guide = guide ?? DesktopGuide()
         controller = HandsFreeController(checkout: checkout)
         self.runner = runner
         self.mic = mic
+        self.actions.onStop = { [weak self] reason in self?.disarm(reason) }
         self.guide.onStop = { [weak self] in self?.disarm() }
         controller.onSpeechStart = { [weak self] in
             guard let self else { return }
-            if self.desktop { self.guide.speechBegan() } else { self.runner.speechBegan() }
+            switch self.mode {
+            case .actions: self.actions.speechBegan()
+            case .guide: self.guide.speechBegan()
+            case .practice: self.runner.speechBegan()
+            }
         }
         controller.onCommand = { [weak self] in self?.receive($0, correction: false) }
         controller.onCorrection = { [weak self] in self?.receive($0, correction: true) }
         controller.onStop = { [weak self] in
             guard let self else { return }
-            if self.desktop { self.guide.stopQuestion() }
+            if self.isActing { self.actions.cancel() }
+            else if self.desktop { self.guide.stopQuestion() }
             else { self.runner.stop("Stopped · Microphone still on") }
+        }
+        controller.onUnaddressed = { [weak self] in
+            guard let self, self.isActing else { return }
+            self.actions.unaddressed()
         }
         controller.onBusy = { [weak self] busy in
             guard let self else { return }
             self.transcribing = busy
-            if self.desktop {
+            if self.isActing { self.actions.transcribing(busy) }
+            else if self.desktop {
                 if busy { self.guide.transcribing() } else { self.guide.finishedTranscribing() }
             }
         }
@@ -54,7 +82,8 @@ import SwiftUI
 
     private func receive(_ text: String, correction: Bool) {
         lastAddressed = Date()
-        if desktop { guide.ask(text, correction: correction) }
+        if isActing { actions.receive(text, correction: correction) }
+        else if desktop { guide.ask(text, correction: correction) }
         else { runner.recognize(text, correction: correction) }
     }
 
@@ -62,27 +91,32 @@ import SwiftUI
         guard desktop, !armed, !preparing else { return }
         screenAllowed = CGPreflightScreenCaptureAccess()
         accessibilityAllowed = AXIsProcessTrusted()
-        targets = HandsFreeGuideCapture.availableTargets()
+        targets = HandsFreeGuideCapture.availableTargets().filter { !isActing || HandsFreeActionBackend.supports($0) }
         if let selected, !targets.contains(selected) { self.selected = nil }
     }
 
     func checkTarget() {
         guard desktop, armed else { return }
-        if !guide.checkFocus() {
-            disarm("Guide stopped because the selected app lost focus.")
+        let focused = isActing ? actions.checkFocus() : guide.checkFocus()
+        if !focused && armed {
+            disarm("Stopped because the selected window changed or lost focus.")
         }
     }
 
     func activationChanged(_ pid: pid_t?) {
         guard desktop, armed, let pid, let selected else { return }
         if pid == selected.id { checkTarget() }
-        else if guide.entered || pid != getpid() {
-            disarm("Guide stopped because another app came forward.")
+        else if entered || pid != getpid() {
+            disarm("Microphone off because another app came forward.")
         }
     }
 
     func modeChanged() {
-        disarm(desktop ? "Choose an app to use Desktop Guide." : "Click a color to try Glimmer, or start listening.")
+        switch mode {
+        case .practice: disarm("Click a color to try Glimmer, or start listening.")
+        case .guide: disarm("Choose an app to use Desktop Guide.")
+        case .actions: disarm("Choose a visible app. Each action needs your approval.")
+        }
         selected = nil
         refreshTargets()
     }
@@ -116,8 +150,9 @@ import SwiftUI
                 lastAddressed = Date()
                 watch.start(now: ProcessInfo.processInfo.systemUptime)
                 if desktop, let selected {
-                    guide.begin(selected)
+                    if isActing { actions.begin(selected) } else { guide.begin(selected) }
                     checkTarget()
+                    guard token == generation else { return }
                 } else {
                     runner.stop("Listening · Say “Freefall, point to the blue button.”")
                 }
@@ -127,8 +162,8 @@ import SwiftUI
                         guard let self, token == self.generation else { return }
                         self.checkTarget()
                         guard token == self.generation else { return }
-                        if self.desktop && !self.guide.entered && Date().timeIntervalSince(self.lastAddressed) > 30 {
-                            self.disarm("Microphone off. Bring the selected app forward within 30 seconds of starting Guide.")
+                        if self.desktop && !self.entered && Date().timeIntervalSince(self.lastAddressed) > 30 {
+                            self.disarm("Microphone off. Bring the selected app forward within 30 seconds of starting.")
                         } else if self.watch.check(now: ProcessInfo.processInfo.systemUptime) {
                             self.disarm("No microphone audio. Check your input and try again.")
                         } else if Date().timeIntervalSince(self.lastAddressed) > 300 {
@@ -140,7 +175,7 @@ import SwiftUI
                     for await data in stream {
                         guard token == generation, armed else { break }
                         watch.pcm(now: ProcessInfo.processInfo.systemUptime)
-                        if !desktop || guide.entered { controller.push(data) }
+                        if !desktop || entered { controller.push(data) }
                     }
                     if token == generation { disarm("Audio buffer filled. Please try again.") }
                 } onCancel: { output.finish() }
@@ -164,6 +199,7 @@ import SwiftUI
         audioStream = nil
         mic.stop()
         mic.onChunk = nil
+        actions.end()
         guide.end()
         controller.reset()
         runner.stop(reason)
@@ -174,6 +210,7 @@ struct LabWindow: View {
     @ObservedObject var session: VoiceSession
     @ObservedObject var runner: TurnRunner
     @ObservedObject var guide: DesktopGuide
+    @ObservedObject var actions: DesktopActions
     @Environment(\.scenePhase) var phase
     private var micActive: Bool { session.armed || session.preparing }
 
@@ -187,38 +224,43 @@ struct LabWindow: View {
                 }
                 Spacer()
                 Button { session.toggle() } label: {
-                    Label(session.preparing ? "Cancel" : (session.armed ? "Mute" : (session.desktop ? "Start Guide" : "Start listening")),
+                    Label(session.preparing ? "Cancel" : (session.armed ? "Mute" : session.mode.startTitle),
                           systemImage: session.armed ? "mic.fill" : "mic")
                 }.controlSize(.large).tint(session.armed ? .red : .accentColor).buttonStyle(.borderedProminent)
                     .disabled(!micActive && session.desktop && (!session.canGuide || runner.busy))
                 Button("Stop") { session.disarm() }
                     .keyboardShortcut(.cancelAction).controlSize(.large)
             }
-            Picker("Mode", selection: $session.desktop) {
-                Text("Practice").tag(false)
-                Text("Desktop Guide").tag(true)
+            Picker("Mode", selection: $session.mode) {
+                Text("Practice").tag(HandsFreeMode.practice)
+                Text("Desktop Guide").tag(HandsFreeMode.guide)
+                Text("Actions").tag(HandsFreeMode.actions)
             }.labelsHidden().pickerStyle(.segmented).disabled(micActive)
-                .onChange(of: session.desktop) { _, _ in session.modeChanged() }
+                .onChange(of: session.mode) { _, _ in session.modeChanged() }
             if session.desktop {
                 GuideSettings(session: session, guide: guide)
             } else {
                 practice
             }
             HStack {
-                if runner.busy || guide.busy || session.transcribing || session.preparing {
+                if runner.busy || guide.busy || actions.busy || session.transcribing || session.preparing {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: session.armed ? "waveform" : "mic.slash")
                         .foregroundStyle(session.armed ? Color.red : Color.secondary)
                 }
                 Text(session.transcribing ? "Transcribing on this Mac…" :
-                     (session.desktop && session.armed ? guide.status : runner.message))
+                     (session.desktop && session.armed ? (session.isActing ? actions.status : guide.status) : runner.message))
                     .font(.body.weight(.medium)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if session.armed { Text("MIC ON").font(.caption.bold()).foregroundStyle(.red) }
             }.frame(minHeight: 32)
             Divider()
-            if session.desktop {
+            if session.isActing {
+                Text("Try “Freefall, click the search field” or “Freefall, type blue sky.”")
+                Text("Say “Actually, type green hills” to revise. Say “Stop” to cancel, or press Esc to turn off the microphone. Text already inserted stays in place.")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+            } else if session.desktop {
                 Text("Say “Freefall, where is Share?” Then try “Actually, where is Print?”")
                 Text("Say “Stop” to clear a question. Click the stop button beside the pointer or return here to turn off the mic.")
                     .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -285,7 +327,7 @@ struct LabWindow: View {
     @StateObject private var session = VoiceSession(runner: TurnRunner())
     var body: some Scene {
         Window("Freefall HandsFree", id: "practice") {
-            LabWindow(session: session, runner: session.runner, guide: session.guide)
+            LabWindow(session: session, runner: session.runner, guide: session.guide, actions: session.actions)
         }.windowResizability(.contentSize)
     }
 }

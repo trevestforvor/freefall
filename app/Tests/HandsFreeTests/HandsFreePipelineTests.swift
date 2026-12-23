@@ -28,8 +28,8 @@ import Testing
     }
 }
 
-/// Feed only the two external synthesized fixtures. No capture or mic permission.
-private final class NoCapture: MicrophoneStreaming {
+/// Feed only external synthesized fixtures. No capture or mic permission.
+final class NoCapture: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
     var deviceID: UInt32?
@@ -44,7 +44,7 @@ private final class NoCapture: MicrophoneStreaming {
             .allSatisfy { env[$0]?.isEmpty == false }
     }
 
-    private func packets(_ url: URL) throws -> [Data] {
+    func packets(_ url: URL) throws -> [Data] {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         try #require(format.sampleRate == 16_000 && format.channelCount == 1)
@@ -131,7 +131,7 @@ private final class NoCapture: MicrophoneStreaming {
         }
         let runner = TurnRunner()
         let session = VoiceSession(runner: runner, mic: NoCapture(), checkout: root, guide: guide)
-        session.desktop = true
+        session.mode = .guide
         defer { session.disarm() }
         try await session.controller.checkHealth()
         guide.begin(surface.target)
@@ -149,5 +149,30 @@ private final class NoCapture: MicrophoneStreaming {
         try #require(result.error == nil, "Guide failed with \(result.error ?? "unknown")")
         #expect((90...410).contains(result.x ?? -1) && (210...390).contains(result.y ?? -1))
         #expect(guide.status.contains("pointing"))
+    }
+
+    /// Exercise the production Actions visual request and local gate. Only
+    /// generated pixels reach the model. No desktop, tap or executor is used.
+    @MainActor @Test(.enabled(if: HandsFreePipelineTests.enabled))
+    func visualActionUsesGlimmerOnlyAsALocationHint() async throws {
+        let env = ProcessInfo.processInfo.environment
+        let root = URL(fileURLWithPath: try #require(env["FREEFALL_HANDSFREE_TEST_ROOT"]), isDirectory: true)
+        let surface = GuideTestSurface()
+        let capture = surface.source()
+        let frame = try await capture.capture(surface.target)
+        var services = ActionServices.local(checkout: root)
+        services.resolve = { intent, _, _, meta, hint in
+            try #require(intent == .click("blue button") && meta.jpeg.isEmpty)
+            let point = try #require(hint)
+            let pixel = try #require(meta.mapping.toShot(point.x, point.y))
+            try #require((90...410).contains(pixel.x) && (210...390).contains(pixel.y))
+            return ResolvedAction(point: point, label: "Search button") { _, _ in
+                Issue.record("A model hint must never authorize a click")
+                return 0
+            }
+        }
+        let proposal = try await services.prepare(.click("blue button"), target: surface.target,
+                                                  capture: capture, frame: frame)
+        #expect(proposal.label == "Search button" && surface.captures == 1)
     }
 }

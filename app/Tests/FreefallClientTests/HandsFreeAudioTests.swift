@@ -33,6 +33,12 @@ private let utterance = frame(3_000, count: 8) + frame(0, count: 40)
         #expect(SpokenIntent("Free fall open Notes") == .command("open Notes"))
         #expect(SpokenIntent("STOP!") == .stop)
         #expect(SpokenIntent("Freefall, stop.") == .stop)
+        for control in ["Cancel.", "Please stop!", "Free fall, cancel that.", "Stop, please.",
+                        "Actually, cancel.", "Freefall, never mind.", "Abort!"] {
+            #expect(SpokenIntent(control) == .stop)
+        }
+        #expect(SpokenIntent("Freefall, click Cancel.") == .command("click Cancel."))
+        #expect(SpokenIntent("Cancel my flight") == nil)
         #expect(SpokenIntent("Actually, the other tab.") == .correction("Actually, the other tab."))
         for other in ["", "open Mail", "I told Freefall to click", "Freefalling", "Freefall!",
                       "Stopwatch", "Actually.", "Stop by the shop", "ActuallyUseful"] {

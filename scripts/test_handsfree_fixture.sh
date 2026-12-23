@@ -9,4 +9,22 @@ mkdir -p "$app/Contents/MacOS"
 cp app/Resources/FixtureApp-Info.plist "$app/Contents/Info.plist"
 cp "$bin/FixtureApp" "$app/Contents/MacOS/FixtureApp"
 codesign --force --timestamp=none --sign - "$app"
-FREEFALL_GUIDE_FIXTURE=1 sh app/scripts/test.sh --filter HandsFreeFixtureTests
+case "${1:-guide}" in
+  guide) FREEFALL_GUIDE_FIXTURE=1 sh app/scripts/test.sh --filter HandsFreeFixtureTests ;;
+  actions) FREEFALL_ACTION_FIXTURE=1 sh app/scripts/test.sh --filter ActionFixtureTests ;;
+  speech)
+    dir=$(mktemp -d)
+    trap 'rm -f "$dir"/*.aiff "$dir"/*.wav; rmdir "$dir"' EXIT
+    sample() {
+      say -v Samantha -r 155 -o "$dir/$1.aiff" "$2"
+      afconvert -f WAVE -d LEI16@16000 -c 1 "$dir/$1.aiff" "$dir/$1.wav"
+    }
+    sample type "Freefall, type: blue sky."
+    sample correction "Actually, type: green hills."
+    sample click "Freefall, click the search button."
+    sample stop "Stop."
+    sample longer "Freefall, type: meeting tomorrow at noon near the library and the coffee shop."
+    FREEFALL_ACTION_WAV_DIR="$dir" FREEFALL_ACTION_FIXTURE=1 sh app/scripts/test.sh --filter ActionFixtureTests
+    ;;
+  *) echo "Usage: sh scripts/test_handsfree_fixture.sh [guide|actions|speech]" >&2; exit 2 ;;
+esac

@@ -122,6 +122,14 @@ struct GuideWindow: Equatable, Sendable {
 
     public func isFrontmost(_ target: GuideTarget) -> Bool { target.allowed && window(target) != nil }
 
+    public func currentWindowID(_ target: GuideTarget) -> CGWindowID? {
+        target.allowed ? window(target)?.number : nil
+    }
+
+    func actionWindow(_ target: GuideTarget, frame: CapturedFrame) -> GuideWindow? {
+        isCurrent(target, frame: frame) ? last?.window : nil
+    }
+
     public func isCurrent(_ target: GuideTarget, frame: CapturedFrame) -> Bool {
         guard let last, last.target == target, sequence == frame.seq, last.window.area == frame.display else { return false }
         guard window(target) == last.window else { cancel(); return false }

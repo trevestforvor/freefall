@@ -34,7 +34,30 @@ struct GuideReply: Decodable, Sendable {
     }
 }
 
-/// A single child owns the HTTPS stream. Cancellation waits for its exit.
+struct ActionGateRequest: Encodable, Sendable {
+    let kind, text, label: String
+    let x, y, width, height: Int
+
+    init?(_ intent: ScopedIntent, label: String, point: CGPoint, frame: CapturedFrame) {
+        guard let pixel = frame.mapping.toShot(point.x, point.y) else { return nil }
+        switch intent {
+        case .click(let name): kind = "click"; text = name
+        case .type(let literal): kind = "type"; text = literal
+        }
+        self.label = label
+        x = pixel.x
+        y = pixel.y
+        width = frame.width
+        height = frame.height
+    }
+}
+
+private struct GateDecision: Decodable, Sendable {
+    let ok: Bool
+    var error: String?
+}
+
+/// Each worker serves exactly one request. Cancellation waits for its exit.
 /// Neither the question nor pixels go in argv, the environment or a temporary file.
 @MainActor final class GuideWorker {
     private let child = Process()
@@ -48,15 +71,29 @@ struct GuideReply: Decodable, Sendable {
     }
 
     func run(_ request: GuideRequest) async -> GuideReply {
-        guard let root, !Task.isCancelled else { return GuideReply(error: "worker") }
+        await exchange(request, module: "freefall.handsfree_guide", failure: GuideReply(error: "worker"),
+                       timeout: GuideReply(error: "timeout"))
+    }
+
+    func allowsReview(_ request: ActionGateRequest) async -> Bool {
+        let deny = GateDecision(ok: false)
+        let decision = await exchange(request, module: "freefall.handsfree_action_gate", failure: deny, timeout: deny)
+        return !Task.isCancelled && decision.ok && decision.error == nil
+    }
+
+    private func exchange<Input: Encodable & Sendable, Output: Decodable & Sendable>(
+        _ request: Input, module: String, failure: Output, timeout: Output
+    ) async -> Output {
+        guard let root, !Task.isCancelled else { return failure }
+        let local = module == "freefall.handsfree_action_gate"
         let input = Pipe(), output = Pipe()
         let writer = input.fileHandleForWriting
         // The child can exit while a large frame is still being written.
-        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return GuideReply(error: "worker") }
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return failure }
         child.executableURL = root.appendingPathComponent(".venv/bin/python")
-        child.arguments = ["-I", "-m", "freefall.handsfree_guide"]
+        child.arguments = ["-I", "-m", module]
         child.currentDirectoryURL = root
-        child.environment = [
+        child.environment = local ? ["PATH": "/usr/bin:/bin"] : [
             "PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(),
             "FREEFALL_HANDSFREE_CONFIG": root.deletingLastPathComponent().appendingPathComponent("HandsFree.local.json").path
         ]
@@ -66,17 +103,17 @@ struct GuideReply: Decodable, Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 child.terminationHandler = { process in
-                    var reply = GuideReply(error: "worker")
+                    var reply = failure
                     if process.terminationStatus == 0,
                        let data = try? output.fileHandleForReading.read(upToCount: 4097), data.count <= 4096,
-                       let parsed = try? JSONDecoder().decode(GuideReply.self, from: data) {
+                       let parsed = try? JSONDecoder().decode(Output.self, from: data) {
                         reply = parsed
                     }
                     let final = reply
                     Task { @MainActor [self] in
                         self.timer?.cancel()
                         self.child.terminationHandler = nil
-                        continuation.resume(returning: self.timedOut ? GuideReply(error: "timeout") : final)
+                        continuation.resume(returning: self.timedOut ? timeout : final)
                     }
                 }
                 do {
@@ -84,11 +121,11 @@ struct GuideReply: Decodable, Sendable {
                     try child.run()
                 } catch {
                     child.terminationHandler = nil
-                    continuation.resume(returning: GuideReply(error: "worker"))
+                    continuation.resume(returning: failure)
                     return
                 }
                 timer = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(25))
+                    try? await Task.sleep(for: .seconds(local ? 5 : 25))
                     guard !Task.isCancelled else { return }
                     self?.timedOut = true
                     self?.terminate()
@@ -97,7 +134,7 @@ struct GuideReply: Decodable, Sendable {
                     defer { try? writer.close() }
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.withoutEscapingSlashes]
-                    if let payload = try? encoder.encode(request), payload.count <= 4 * 1024 * 1024 {
+                    if let payload = try? encoder.encode(request), payload.count <= (local ? 16 * 1024 : 4 * 1024 * 1024) {
                         try? writer.write(contentsOf: payload)
                     }
                 }

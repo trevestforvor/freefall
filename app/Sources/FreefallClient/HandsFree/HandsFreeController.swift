@@ -19,7 +19,12 @@ enum SpokenIntent: Equatable {
         }
         let addressed = tail("freefall", in: text) ?? tail("free fall", in: text)
         let instruction = addressed ?? text
-        if instruction.trimmingCharacters(in: punctuation).lowercased() == "stop" {
+        let control = tail("actually", in: instruction) ?? instruction
+        let phrase = control.lowercased().components(separatedBy: punctuation)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        if ["stop", "stop now", "stop it", "stop that", "please stop", "stop please",
+            "cancel", "cancel it", "cancel that", "please cancel", "cancel please",
+            "abort", "never mind", "nevermind"].contains(phrase) {
             self = .stop
         } else if tail("actually", in: instruction) != nil {
             self = .correction(instruction)
@@ -36,6 +41,7 @@ enum SpokenIntent: Equatable {
 @MainActor
 public final class HandsFreeController {
     public var onSpeechStart: (() -> Void)?
+    public var onUnaddressed: (() -> Void)?
     public var onBusy: ((Bool) -> Void)?
     public var onCommand: ((String) -> Void)?
     public var onCorrection: ((String) -> Void)?
@@ -199,7 +205,7 @@ public final class HandsFreeController {
                 case .stop: self.onStop?()
                 case .command(let command): self.onCommand?(command)
                 case .correction(let correction): self.onCorrection?(correction)
-                case nil: break
+                case nil: self.onUnaddressed?()
                 }
             case .failure(let error):
                 self.onError?((error as? PhononError)?.errorDescription

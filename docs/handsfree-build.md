@@ -1,9 +1,9 @@
 # Freefall HandsFree for macOS
 
-**Desktop Guide** points to a control in the front window of an app you choose
-and displays short answers in Freefall's overlay. **Practice** uses a generated
-picture with two colored buttons. Both modes start with the microphone off.
-The companion has no click, typing, clipboard or app-launch command.
+**Practice** uses a generated picture with two colored buttons. **Desktop
+Guide** points and answers questions about an app you choose. It stays
+read-only. **Actions** can press a supported button, focus a field or insert
+text in one window with your approval. All modes start with the microphone off.
 
 ## Try Desktop Guide
 
@@ -34,6 +34,40 @@ be discarded. Ask again with the intended window in front. Another screen,
 a menu, a popover or a second document can fall outside the captured region.
 The model can misread or misplace controls, especially after scrolling.
 
+## Try Actions
+
+1. Start with a disposable document. Choose **Actions**, grant the same
+   permissions as Guide, select **Shared app** and click **Start Actions**.
+   Bring the intended window forward within 30 seconds and keep it in front.
+   Look for **Actions · Mic on**. If the input monitor fails, check
+   **Accessibility** and **Input Monitoring** in Privacy & Security.
+2. Say “Freefall, click the Search field” to focus a field or “Freefall,
+   click Search” to press a button. For typing, put the cursor in an editable
+   field with nothing selected and say “Freefall, type meeting tomorrow at noon.”
+   A short pause after “type” helps Phonon distinguish it from “tight.”
+3. Check the highlighted control, app, label and exact text. Use the mouse or
+   trackpad to press **Click once** or **Insert once** within 15 seconds.
+   Every action requires a fresh physical click. Voice and keyboard shortcuts
+   cannot approve. Choose **Cancel** or let the card expire if anything looks
+   wrong. Keep the pointer still after approving.
+4. To revise a request within 30 seconds, say “Actually, click Next” or
+   “Actually, type meeting on Friday.” New speech cancels pending work as
+   soon as Silero detects it. A correction needs fresh approval. Say “Stop”
+   or “Cancel” to withdraw the request and keep listening. Press **Escape**
+   or click the overlay stop square to turn the mic off.
+
+**Stopping cannot undo a click or remove text already inserted.** Typing
+runs in small chunks. A correction inserts at the current cursor. Check the
+window before retrying an interrupted or uncertain action.
+
+Actions uses macOS Accessibility and requires one unambiguous native control.
+Only selected button names such as Search, Next and Format are supported.
+Web pages, dialogs, secure fields, chained commands and sensitive actions
+such as Send or Delete are outside this pilot. Dictation accepts one line
+of up to 160 characters. It usually drops a final period. Check punctuation
+in the preview. It never presses Return or uses the clipboard. An app can
+still react to typing or a button press, so avoid sensitive workflows.
+
 ## What is shared
 
 - The microphone feeds a bounded queue. While waiting for the selected app to
@@ -47,6 +81,12 @@ The model can misread or misplace controls, especially after scrolling.
   to the configured Olares endpoint. A correction includes the previous
   question. The previous image is never included. No audio, raw Accessibility
   tree, app list or continuous screen stream goes to the model.
+- Actions also captures the selected window for each proposal. Named controls
+  and dictated text are checked locally. A visual request like “Freefall,
+  click the blue button” sends one window image and a short description to
+  Olares for a location hint. The image can include previously typed text.
+  The model cannot supply text to insert or authorize an action. A local
+  input monitor watches for keyboard and pointer activity to let you take over.
 - Freefall checks process identity, window ID, position and permissions.
   Password-manager windows and recognized protected fields are masked.
   A failed focus or privacy check can block capture. Masking is best effort
@@ -135,23 +175,29 @@ Run the offline suites after installing the development dependencies.
 
 ```sh
 uv pip install --python .venv/bin/python -e '.[dev]'
-sh app/scripts/test.sh --filter HandsFree
+sh app/scripts/test.sh --filter 'HandsFree|DesktopActions|ActionVoice|DesktopGuide'
 .venv/bin/python -m pytest tests/test_handsfree*.py
 ```
 
-An optional **local desktop test** briefly activates the bundled FixtureApp
-in its own process and checks one window capture and Guide overlay. It requires
-Screen Recording and Accessibility for the test runner. It does not use the
-microphone or network and does not save a screenshot.
+These optional **desktop tests** activate a fresh copy of the bundled
+FixtureApp. Grant the test runner Screen Recording and Accessibility and
+leave the window in front. The first checks Guide capture and overlay.
+The second authorizes fixed test actions in the fixture only, including
+focusing Search, typing, clicking and interrupting an insertion. The third
+uses macOS `say` and `afconvert` with local Silero and Phonon. It exercises
+the approval panel with test-process-only events, corrects text, cancels
+a click and interrupts typing. None uses the microphone.
 
 ```sh
 sh scripts/test_handsfree_fixture.sh
+sh scripts/test_handsfree_fixture.sh actions
+sh scripts/test_handsfree_fixture.sh speech
 ```
 
 The following optional tests call the configured services on generated data.
-The first measures model time for Practice. The second exercises both modes
-with synthetic voice and images, including a correction. No real microphone
-or desktop capture is used for these service tests.
+The first measures model time for Practice. The second exercises Practice
+and Guide with synthetic voice and images, including a correction. No real
+microphone or desktop capture is used for these service tests.
 
 ```sh
 FREEFALL_HANDSFREE_CONFIG="$PWD/../HandsFree.local.json" \
