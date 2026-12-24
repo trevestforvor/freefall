@@ -213,7 +213,10 @@ import Testing
             try await speak("correction")
         }
         try await wait(.ready)
-        try #require(actions.entered && review.previews.isEmpty && decisions == ["scroll", "click", "click", "done"],
+        // The replacement asks for one exact link. After verification
+        // there must be no fourth observation or extra planner request.
+        let expected = interrupt ? ["scroll", "click", "click"] : ["scroll", "click", "click", "done"]
+        try #require(actions.entered && review.previews.isEmpty && decisions == expected,
                      "Unexpected navigation decisions \(decisions). \(actions.status)")
         try #require(commits == (interrupt ? ["scroll down", mountain] : ["scroll down", mountain, summit]))
         try #require(actions.completedSteps == (interrupt ? 1 : 3))

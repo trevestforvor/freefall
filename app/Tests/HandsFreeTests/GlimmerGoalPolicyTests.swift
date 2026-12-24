@@ -132,6 +132,20 @@ import Testing
         #expect(try goal.decide(GoalReply(action: "done"), controls: []) == nil)
     }
 
+    @Test func singleLinkCompletionRequiresTheEntireSpokenRequest() throws {
+        let link = GoalStep(action: "click", label: "link: mountain trails")
+        let correction = try #require(GlimmerGoal("Actually, open mountain trails.", correction: true))
+        #expect(correction.requestedOnlyThisLink(link))
+        #expect(!correction.requestedOnlyThisLink(GoalStep(action: "click", label: "link: trails")))
+        #expect(!correction.requestedOnlyThisLink(GoalStep(action: "scroll", label: "scroll down")))
+        #expect(!correction.requestedOnlyThisLink(GoalStep(action: "click", label: "mountain trails button")))
+        for text in ["Open Mountain Trails then the summit guide", "Click on mountain trails and scroll down",
+                     "Open mountain trails guide", "Show me mountain trails"] {
+            let longer = try #require(GlimmerGoal(text, correction: false))
+            #expect(!longer.requestedOnlyThisLink(link))
+        }
+    }
+
     @Test func scrollAndLinkHistorySurvivesFreshCatalogs() throws {
         var goal = try #require(GlimmerGoal("Open Mountain Trails then the summit map", correction: false))
         let down = control("scroll down"), up = control("scroll up")

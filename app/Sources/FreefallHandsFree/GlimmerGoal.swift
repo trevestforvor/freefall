@@ -122,6 +122,27 @@ struct GlimmerGoal {
         task = request
     }
 
+    /// A single explicit destination can be checked on the Mac. Only call
+    /// after the browser has confirmed the exact URL and original tab.
+    /// Compare the whole request so a longer multi-page goal keeps running.
+    func requestedOnlyThisLink(_ step: GoalStep) -> Bool {
+        guard step.action == "click", step.label.hasPrefix("link: ") else { return false }
+        func words(_ text: String) -> String {
+            text.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        }
+        let title = words(String(step.label.dropFirst(6)))
+        guard !title.isEmpty else { return false }
+        var request = words(task)
+        if request.hasPrefix("please ") { request.removeFirst(7) }
+        for preamble in ["scroll down and ", "scroll up and "] where request.hasPrefix(preamble) {
+            request.removeFirst(preamble.count)
+            break
+        }
+        return ["open", "visit", "go to", "navigate to", "follow", "click", "click on"].contains { verb in
+            request == verb + " " + title || request == verb + " the " + title
+        }
+    }
+
     private func valid(_ controls: [GoalControl]) -> Bool {
         controls.count <= 24 && Set(controls.map(\.label)).count == controls.count &&
         controls.filter(\.focused).count <= 1 &&

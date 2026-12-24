@@ -15,15 +15,29 @@ public enum WebScrollDirection: String, Sendable, CaseIterable {
     // Choose one nearby accessibility element, never a global wheel event.
     // Skip distant, oversized, horizontal or already visible anchors.
     func distance(to rect: CGRect, in viewport: CGRect) -> CGFloat? {
-        guard !viewport.isEmpty, !rect.isEmpty, rect.height <= viewport.height,
-              rect.minX >= viewport.minX, rect.maxX <= viewport.maxX else { return nil }
+        guard !viewport.isEmpty, rect.size.width >= 4, rect.size.height >= 0,
+              rect.height <= viewport.height, rect.minX >= viewport.minX, rect.maxX <= viewport.maxX
+        else { return nil }
+        // Chromium clips an offscreen element to a zero-height strip on
+        // the viewport boundary. It may be revealed but never clicked there.
+        if rect.height == 0 {
+            guard rect.minY == (self == .down ? viewport.maxY : viewport.minY) else { return nil }
+            return viewport.height
+        }
         let beyond = self == .down ? rect.maxY - viewport.maxY : viewport.minY - rect.minY
         guard beyond > 0, beyond <= viewport.height * 1.1 else { return nil }
         return abs(beyond - viewport.height * 0.72)
     }
 
     func acknowledged(from before: CGRect, to after: CGRect, in viewport: CGRect) -> Bool {
-        guard viewport.contains(after), before.size == after.size, before.minX == after.minX else { return false }
+        guard distance(to: before, in: viewport) != nil,
+              after.size.height > 0, viewport.contains(after),
+              before.width == after.width, before.minX == after.minX else { return false }
+        if before.height == 0 {
+            // The same AX node must acquire real bounds inside the page.
+            return self == .down ? after.minY < before.minY : after.maxY > before.maxY
+        }
+        guard before.height == after.height else { return false }
         return self == .down ? after.minY < before.minY : after.minY > before.minY
     }
 }
@@ -757,7 +771,10 @@ private actor ScopedAXSession {
                    let rect = node.frame {
                     for direction in WebScrollDirection.allCases {
                         guard let distance = direction.distance(to: rect, in: page.viewport),
-                              distance < (anchors[direction]?.distance ?? .infinity),
+                              // Depth-first traversal visits siblings in reverse.
+                              // For clipped ties prefer the nearest in document order.
+                              distance < (anchors[direction]?.distance ?? .infinity) ||
+                                  (rect.height == 0 && direction == .down && distance == anchors[direction]?.distance),
                               same(node.node(kAXWindowAttribute), state.window),
                               node.actions.contains("AXScrollToVisible") else { continue }
                         let info = ElementSnapshot(role: role, name: direction.label,
@@ -790,7 +807,7 @@ private actor ScopedAXSession {
         catch { return false }
     }
 
-    func discover(mapping: Mapping, batch: UUID) throws -> [GoalControl] {
+    func discover(mapping: Mapping, batch: UUID) async throws -> [GoalControl] {
         let state = try current()
         initial = state
         let candidates = try controls(in: state)
@@ -802,8 +819,14 @@ private actor ScopedAXSession {
             guard ContinuousClock.now < deadline else { throw ScopedActionError.unknown }
             let point = bound.control.point
             guard let label = ScopedActionPolicy.goalLabel(at: index, in: items, metadata: bound.info.name),
-                  let pixel = mapping.toShot(point.x, point.y),
-                  (try? validateContext(bound, state, for: bound.control.scroll.map(ScopedIntent.scroll) ?? .click(label))) != nil,
+                  let pixel = mapping.toShot(point.x, point.y) else { continue }
+            // Immediately after a scroll, Chromium can initially report the
+            // enclosing group at the link center. Give its hit test one turn
+            // to settle, then require the normal identity and visibility checks.
+            if bound.control.link != nil, state.app.element(at: point)?.role == "AXGroup" {
+                try await Task.sleep(for: .milliseconds(35))
+            }
+            guard (try? validateContext(bound, state, for: bound.control.scroll.map(ScopedIntent.scroll) ?? .click(label))) != nil,
                   uncovered(point) else { continue }
             let focused = bound.control.link == nil && bound.control.scroll == nil && same(state.focus, bound.node)
             if focused && result.contains(where: { $0.focused }) { throw ScopedActionError.changed }

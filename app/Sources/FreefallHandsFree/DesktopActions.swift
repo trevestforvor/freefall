@@ -411,6 +411,13 @@ import FreefallClient
                     else { recentQuery = nil }
                     goal.record(proposal)
                     completedSteps = goal.history.count
+                    // A verified single-link request is finished. Do not share
+                    // the destination with the model or invite a follow-up click.
+                    if changedPage && goal.requestedOnlyThisLink(proposal.step) {
+                        totalSteps = completedSteps
+                        finish("Opened the requested link. Check the page.")
+                        return
+                    }
                 }
                 throw GoalFailure.limit
             }

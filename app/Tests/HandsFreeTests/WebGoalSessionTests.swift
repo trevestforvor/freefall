@@ -264,6 +264,23 @@ import Testing
         }
     }
 
+    @Test func stopAtVerifiedSingleLinkWithoutSendingTheNewPageToThePlanner() async throws {
+        let h = PageHarness()
+        let destination = "https://catalog.invalid/mountains"
+        let link = choice("link: mountain trails", destination: destination)
+        h.choices = { [link] }
+        h.reply = { _ in GoalReply(action: "click", id: 1) }
+        h.onCommit = { [unowned h] _ in h.address = destination; h.tab += 1 }
+        let actions = h.start()
+        defer { actions.end() }
+        actions.speechBegan()
+        actions.receive("Open the Mountain Trails.", correction: false)
+        try await wait { actions.phase == .ready }
+        #expect(h.commits == [.click("link: mountain trails")])
+        #expect(actions.completedSteps == 1 && h.requests.count == 1 && h.surface.captures == 1)
+        #expect(actions.status.contains("Opened the requested link"))
+    }
+
     @Test func aCorrectionAfterTypingRequiresAVerifiedNewPage() async throws {
         for navigates in [false, true] {
             let h = PageHarness()

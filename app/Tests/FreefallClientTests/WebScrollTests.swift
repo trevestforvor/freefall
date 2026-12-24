@@ -24,6 +24,34 @@ import Testing
         }
     }
 
+    @Test func chromeClippedLinkMustAppearInsideThePageWithoutHorizontalMovement() {
+        // Chrome exposed this link as a strip at the bottom of the viewport
+        // before AXScrollToVisible revealed its full 61-point height.
+        let page = CGRect(x: 22, y: 139, width: 1060, height: 693)
+        let visible = CGRect(x: 752, y: 564, width: 242, height: 61)
+        for direction in WebScrollDirection.allCases {
+            let down = direction == .down
+            let edge = CGRect(x: 752, y: down ? 832 : 139, width: 242, height: 0)
+            let opposite: WebScrollDirection = down ? .up : .down
+            #expect(direction.distance(to: edge, in: page) != nil)
+            #expect(opposite.distance(to: edge, in: page) == nil)
+            #expect(direction.acknowledged(from: edge, to: visible, in: page))
+            #expect(!opposite.acknowledged(from: edge, to: visible, in: page))
+
+            let interior = CGRect(x: 752, y: 564, width: 242, height: 0)
+            let clipped = CGRect(x: 752, y: down ? 772 : 138, width: 242, height: 61)
+            for invalid in [edge, interior, clipped, visible.offsetBy(dx: 1, dy: 0),
+                            CGRect(x: 752, y: 564, width: 241, height: 61)] {
+                #expect(!direction.acknowledged(from: edge, to: invalid, in: page))
+            }
+            for invalid in [interior, edge.offsetBy(dx: 0, dy: down ? 1 : -1),
+                            edge.offsetBy(dx: 89, dy: 0), edge.offsetBy(dx: -731, dy: 0)] {
+                #expect(direction.distance(to: invalid, in: page) == nil)
+                #expect(!direction.acknowledged(from: invalid, to: visible, in: page))
+            }
+        }
+    }
+
     @Test func credentialsAndLinkDestinationsStayOutOfTheModelRequest() throws {
         let link = try #require(URL(string: "https://site.invalid/example?opaque=value"))
         var c = GoalControl(id: 1, label: "link: fresh air", x: 45, y: 42, focused: false, empty: false)
